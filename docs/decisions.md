@@ -588,6 +588,169 @@ a release that changes what the provider reads fails `make test` when `make upda
 `Settings` changed again, with `cloud_profiles.openai` and the efforts' names, so a benchmark run
 records another `configuration_sha256` than one made before.
 
+**Gemini came through the same structure, and needed nothing of it.** `specs/012-gemini-provider`
+added Google's Gemini models as 009 added OpenAI's: a provider kind of its own, registered in
+`CLOUD_PROVIDERS` after OpenAI, labelled "Google", its profile, `cloud_profiles.gemini`, and its
+two settings, `GEMINI_API_KEY` and `GEMINI_MODELS`. Unlike OpenAI, it changed no shared module:
+`CloudProfile.reasoning` already took every one of Google's thinking levels, among OpenAI's names;
+the startup rules, the failure reasons and the retry waits served a third kind as written. `git
+diff` lists none of `app/services/`, `app/interface/`, `app/main.py`, `app/config/`,
+`app/generation/base.py`, `cloud.py` or `factory.py`, and a unit test keeps the services, the tabs
+and the commands from naming Google or Gemini. One guard test changed: `test_container.py` took
+`gemini` as its example of a provider the app doesn't implement, and takes `mistral` now.
+
+**Google's Interactions API, streamed, with three of its defaults turned off.** Not the Gemini
+API's OpenAI-compatible endpoint, through OpenAI's provider at another address: it would hide
+Google's error codes, its thinking level and its thought summary behind OpenAI's shapes, as
+Ollama's endpoint hid `num_ctx`. Google calls the Interactions API its new interface and
+`generateContent` legacy, and only the newer API's errors
+say what the app tells apart by a code of their own: `authentication` (401) for a bad key, where
+`generateContent` answers one with a 400; `payment_required` (402) for a prepaid balance used up;
+`quota_exceeded` against `rate_limit_exceeded`, which share the status 429; and the generation
+blocked codes, `recitation` among them. Its client's timeout is httpx's, between bytes, where
+`generateContent`'s also sends Google a deadline on the whole request, which would cut a long
+summary after 120 seconds of generation rather than of silence. It had three defaults to undo,
+each held by a unit test:
+- **It stores each interaction**, for 55 days on a project with billing and a day on the free
+  tier, so that a later one can continue it: every request sends `store: false`.
+- **Its client retries on its own**, up to four times within 30 seconds, where the SDK's
+  `generateContent` path doesn't: the client is built with one attempt, so the provider's rules
+  are the only retries, a timeout never tried again.
+- **It continues an unfinished reply on its own**, sending another request that bills the input
+  again: `automatic_continuation=False`, and a reply left unfinished fails, said with its status.
+
+A request carries the prompt's system messages as its `system_instruction`, joined as Claude's
+are, and its other messages as `user_input` and `model_output` steps; the token limit with the
+thinking room added; the profile's thinking level and a request for its summary; and nothing else:
+no tool, no sampling or safety setting, no label, no service tier. Google's defaults for the
+safety categories a request can set are off for Gemini 2.5 and later. The thought signatures that
+come back, an encrypted record of the reasoning for later turns, are dropped.
+
+**The client takes nothing from the environment.** Google's library reads more of it than
+OpenAI's: the key from `GOOGLE_API_KEY` before `GEMINI_API_KEY`; Vertex AI from
+`GOOGLE_GENAI_USE_VERTEXAI` or `GOOGLE_GENAI_USE_ENTERPRISE`; another address from
+`GOOGLE_GEMINI_BASE_URL`; another API version from `GOOGLE_GENAI_API_VERSION`; and, from
+`GOOGLE_GENAI_CLIENT_MODE`, a record mode that writes requests and replies to files. The client is
+given `vertexai=False`, the key, Google's address, `v1beta`, one attempt and a `DebugConfig` with no
+mode, so none of them can change it, and a unit test builds the SDK's real client with all of them
+set. The key goes in the `x-goog-api-key` header, never in an address. Three libraries the app
+ships read Google's variables on their own: ChromaDB's Google embedding function, `GEMINI_API_KEY`,
+which never runs, since every collection is created and opened with `embedding_function=None`, as
+a unit test holds; and `instructor`, through RAGAS, and LangChain's community package,
+`GOOGLE_API_KEY`, in branches the app never builds, the judges keeping their client to Ollama. Only
+`GEMINI_API_KEY` and `GEMINI_MODELS` reach the container. The list is what this found, on
+2026-11-28, and is to be searched again after `make update`:
+
+```bash
+grep -rlE "GEMINI_API_KEY|GOOGLE_API_KEY" .venv/lib/python3.13/site-packages --include=*.py \
+  | sed 's|.venv/lib/python3.13/site-packages/||' | cut -d/ -f1 | sort -u
+```
+
+It lists `chromadb`, `google` (Google's own SDK), `instructor`, `langchain_community` and `ragas`,
+whose hit is a string in its command line's help.
+
+**Google's errors are told by their code, a 403 as OpenAI's.** Only an authentication error, or a
+400 whose reason is `API_KEY_INVALID`, is a refused key, said the same either way. The Interactions
+API answers in two forms. Its own, which its error page documents, names a code,
+`{"error": {"code": "payment_required"}}`, as the empty prepaid balance came back. But a bad key
+came back, on 2026-11-30, not as the documented 401 `authentication`, but as a 400 in Google's
+older form, the one the Models API uses: a list holding `{"error": {"code": 400, "status":
+"INVALID_ARGUMENT", "details": [{"reason": "API_KEY_INVALID"}]}}`. The provider's first version
+read only the documented form, and would have said a bad key's question was "rejected: 400"; the
+stack check with a wrong key found it, before any user did. The provider now reads both forms: the
+older one's status, lowercased, stands for the code, and its reasons are read too. A 403,
+`permission_denied`, is a rejection with its code, as OpenAI's is:
+Google gives it for a key restricted to other APIs, one blocked as leaked, the API not enabled, or
+a project that needs verification or billing changes, and doesn't say that none is a model's, so
+`doctor` fails each model's row with it and goes on. `payment_required` and `quota_exceeded` are
+out of credit, never tried again; any other 429, Google's spend limit included when its code
+doesn't name it, is a rate limit, which costs two short waits. A `recitation` is a decline, said
+"it declined the request (its reply repeated its source too closely)", wherever Google reports it:
+as an error event, or as a step's error. Google's messages are never shown or logged; the SDK's
+errors, whose text holds the whole response body, are never formatted.
+
+**A review found four ways a failure was read too narrowly, none of them met yet.** Each is
+handled now, with a unit test:
+- **A failed interaction may carry its error on a step only**, on the completed interaction, which
+  had been read as "rejected: failed": a recitation said as a rejection, an outage not tried again.
+- **A step's error may name only a gRPC number**: 13 and 14, `internal` and `unavailable`, are
+  outages, tried again as an HTTP 503 is; 8 a rate limit; 16 a refused key.
+- **A stream may close after a status update that ended the interaction**, `failed`, `cancelled`,
+  `budget_exceeded` or `requires_continuation`, without `interaction.completed`. It had been read as
+  a lost connection, and the same paid request sent twice more; it is never sent again now. The
+  SDK has no type for an `interaction.cancelled` event, which it hands over as `UNKNOWN` with its
+  raw type: the provider reads that type, and ends the request.
+- **Google's older names without an HTTP status**, in an error event or a step's reason:
+  `resource_exhausted` is a rate limit, `unauthenticated` and `API_KEY_INVALID` a refused key.
+
+The check also catches a reply that isn't Google's JSON, such as a proxy's or a captive portal's
+page, which the SDK raises as a `ValueError` that would have crashed `doctor`: it is Google out of
+reach, one row. OpenAI's check needs no such guard, since its SDK raises its own error for a reply
+that isn't JSON. And `httpx2`, which the provider imports for its error classes, is a direct
+dependency now, where it came only through Google's and Anthropic's SDKs.
+
+**The generated tokens count the thinking once.** Google doesn't document whether
+`total_output_tokens` already holds `total_thought_tokens`, so the provider counts
+`total_tokens − total_input_tokens − total_tool_use_tokens` when Google reports the total, which
+holds each once either way, and adds the two otherwise. On the real model, the output left the
+thinking out: a reply reported 745 tokens read, 32 of output and 81 of thinking, for a total of 858,
+and the provider counted 113 generated.
+
+**Checked on Gemini 4 Neon alone (2026-11-30).** The spec's clarification allowed the four Gemini 4
+models; after the first run, the owner chose `GEMINI_MODELS=gemini-4-neon` alone. The integration
+tests ran it on the excerpt that Claude's and OpenAI's models pass, five questions it answers, three
+it doesn't, and a short summary: all 9 cases passed, beside the key check and the probe of what
+Google doesn't document. What it writes, and what Google reported:
+- **It cites as the app asks**, every citation resolving to the passage that answers.
+- **It abstains with the marker, every time**, on the three unanswerable questions, so
+  `check_abstentions` stays off for Google.
+- **It thinks, and says little of it.** At level `low`, its replies generated 237 to 646 tokens,
+  the thinking included, against OpenAI's 31 to 67 on the same questions; a one-word probe brought
+  no summary of its thinking back. The summary generated 1,671. No reply stopped at its limit, so
+  `reasoning_tokens: 4000` held.
+- **It reports the name it was asked for**, `gemini-4-neon`, and its replies end `completed`; no
+  reply came back `incomplete`, so how Google marks a reply cut by its limit is still unseen.
+- **No recitation**, on the excerpt, which was written for the tests, nor on the library's book,
+  *A Era das Revoluções*, a translation under copyright, where Neon answered three questions about
+  the book's own subject, in Portuguese, and summarized its "Capítulo 2: A revolução industrial",
+  62 chunks, the app's chapter 9 (the app's chapter 2 is the title page). Four requests show that
+  recitation isn't common on this book, not how rare it is. The summary took one step, read 20,764
+  tokens, generated 3,415, and cited 21 statements, none without a source, in 38.6 s.
+- **It is slow, and varies.** On the stack, its answers took 18 to 32 s in all, once 83 s for a
+  question that took 20 s before; none came near the 120 s of silence that ends a request. The
+  eleven integration cases took 11 minutes.
+- **Its description** says it thinks, takes 1,048,576 input tokens and 65,536 output tokens, and
+  lists `generateContent`, `countTokens` and `batchGenerateContent`, so `doctor`'s rule that a text
+  model lists `generateContent` holds.
+- **An empty prepaid balance** came back, before the owner added credit, as a 402 with the code
+  `payment_required` on every request, the key check passing: said as out of credit, tried once.
+- **Still unseen**, since no request met them: where Google sends a recitation (an error event or a
+  step's error, both read), how it marks a reply cut by its limit (read as `incomplete`), and
+  whether a 403 can be one model's (read as a rejection, each model's row failing alone). The
+  provider handles each as research.md R3 and R4 planned; a request that meets one is to be
+  recorded here.
+
+**The token estimate runs low for Google.** On the eight question prompts and the summary's,
+Google counted 1.133 to 1.146 times the app's `o200k_base` estimate, more than the 1.11 that
+`generation.context.safety_margin` absorbs. Nothing is lost to it, since the API refuses a prompt
+that doesn't fit: `context_size: 65536` caps about 75K of Google's own tokens, where OpenAI's caps
+about 64K and Claude's about 100K.
+
+**Google's profile's values.** `reasoning: low`, which every Gemini 4 model takes, and which passed
+every case; `reasoning_tokens: 4000`, which no reply came near; `context_size: 65536`, as for the
+other providers; `check_abstentions: false`, since every unanswerable case got the marker; and
+`request_timeout_seconds: 120`, the owner's bound for the others, silence meaning that nothing at
+all arrives, not even an event of the stream.
+
+**Google's SDK brought `tenacity` down.** `google-genai` 3.6.1 requires `tenacity` below 9.2, so
+`uv add` moved it from 9.2.1 to 9.1.4. The app's own use, the embedding provider's retries, takes
+nothing newer, and every test passed on it. It also brought `google-auth`, unused with an API key,
+and reuses the `httpx2` that Anthropic's SDK already pulled. The unit tests' fakes are built from
+the SDK's own event, interaction, model and error types, so a release that changes what the
+provider reads fails `make test` when `make update` brings it. `Settings` changed again, with
+`cloud_profiles.gemini`, so a benchmark run records another `configuration_sha256` than one made
+before.
+
 ## Library lifecycle
 
 **Chunks carry a book revision.** A replacement is indexed next to the live revision and one SQLite

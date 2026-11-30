@@ -134,6 +134,34 @@ def test_no_service_tab_or_command_names_openai():
     assert named == []
 
 
+def test_no_service_tab_or_command_names_google_or_gemini():
+    """specs/012-gemini-provider, SC-012."""
+    application = Path(__file__).resolve().parents[2] / "app"
+    files = [*(application / "services").rglob("*.py"), *(application / "interface").rglob("*.py")]
+    files.append(application / "main.py")
+
+    named = [
+        str(path)
+        for path in files
+        if re.search(r"google|gemini", path.read_text(encoding="utf-8"), flags=re.IGNORECASE)
+    ]
+
+    assert named == []
+
+
+def test_no_code_of_the_application_names_one_of_geminis_models():
+    """A model is named in configuration (Principle I)."""
+    application = Path(__file__).resolve().parents[2] / "app"
+
+    named = [
+        str(path)
+        for path in application.rglob("*.py")
+        if re.search(r"gemini-[0-9]", path.read_text(encoding="utf-8"), flags=re.IGNORECASE)
+    ]
+
+    assert named == []
+
+
 def test_no_code_of_the_application_names_one_of_openais_models():
     application = Path(__file__).resolve().parents[2] / "app"
 

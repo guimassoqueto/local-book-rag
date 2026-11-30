@@ -633,7 +633,7 @@ class OllamaWithoutCloudModels(FakeRuntime):
     """Ollama, which has the local models and knows no cloud model's name."""
 
     def model_info(self, name):
-        if name.startswith("claude-") or name == "gpt-a":
+        if name.startswith("claude-") or name in ("gpt-a", "gemini-a"):
             raise ModelNotFoundError(f"{name} is not on the Ollama server.")
         return super().model_info(name)
 
@@ -693,6 +693,39 @@ def test_a_judge_naming_an_openai_model_is_refused_before_the_run_starts(lab, mo
 
     assert libraries == {} and models == {}
     assert openai_client.options is None and openai_client.calls == 0
+
+
+GEMINI = {"GEMINI_API_KEY": "AIza-test-gemini", "GEMINI_MODELS": "gemini-a"}
+
+
+def test_a_variant_naming_a_gemini_model_is_refused_before_the_run_starts(lab, models, monkeypatch, gemini_client):
+    """specs/012-gemini-provider, FR-020, SC-009."""
+    runner, _, libraries, _ = lab
+    for name, value in GEMINI.items():
+        monkeypatch.setenv(name, value)
+    variant = VariantConfig(name="cloud", overrides={"llm": {"model": "gemini-a"}})
+    experiment = Experiment(name="test", kind="generation", description="A test.", variants=(variant,), judge=JUDGE)
+
+    with pytest.raises(ValueError, match="llm_profiles has no entry for llm.model 'gemini-a'"):
+        runner.run(experiment)
+
+    assert libraries == {} and models == {}
+    assert gemini_client.options is None and gemini_client.calls == 0
+
+
+def test_a_judge_naming_a_gemini_model_is_refused_before_the_run_starts(lab, models, monkeypatch, gemini_client):
+    """specs/012-gemini-provider, FR-020, SC-009."""
+    runner, _, libraries, _ = lab
+    for name, value in GEMINI.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(benchmark, "OllamaRuntime", lambda url, timeout: OllamaWithoutCloudModels())
+    judge = JudgeConfig(model="gemini-a", embedding_model="qwen3-embedding:0.6b", max_tokens=6000)
+
+    with pytest.raises(ModelNotFoundError, match="gemini-a"):
+        runner.run(experiment_of("generation", judge=judge))
+
+    assert libraries == {} and models == {}
+    assert gemini_client.options is None and gemini_client.calls == 0
 
 
 def test_a_workspace_is_assembled_without_the_environment_so_it_offers_no_cloud_model(

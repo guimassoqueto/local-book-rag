@@ -3,11 +3,14 @@
 import argparse
 import dataclasses
 import json
+import logging
 import re
 
 import anthropic
+import httpx2
 import openai
 import pytest
+from google.genai import _interactions as gemini_errors
 from pydantic import SecretStr
 
 from app import main
@@ -24,10 +27,14 @@ from app.services.health_service import CheckResult, HealthService
 from tests.fakes import (
     FakeAnthropicClient,
     FakeCloud,
+    FakeInteraction,
     FakeLLM,
     FakeResponse,
     WordCounter,
     anthropic_model_info,
+    gemini_model,
+    gemini_models_error,
+    gemini_status_error,
     openai_model,
     openai_status_error,
 )
@@ -655,3 +662,227 @@ def test_doctor_prints_openais_rows_and_fails_on_a_failing_one(container, librar
     assert stopped.value.code == 1
     assert "[FAIL] openai" in out and "OpenAI refused the API key" in out
     assert "sk-test-openai" not in out
+
+
+# Gemini in ask and summarize (specs/012-gemini-provider, US1, US2, SC-001, SC-002)
+
+GEMINI_KEY = "AIza-test-gemini-key"
+GEMINI_ENVIRON = {"GEMINI_API_KEY": GEMINI_KEY, "GEMINI_MODELS": "gemini-a,gemini-b"}
+RECITED = "it declined the request (its reply repeated its source too closely)"
+
+
+@pytest.fixture
+def records():
+    """Every record the app's loggers emit during the test, whatever handlers they have."""
+    caught = []
+
+    class Catch(logging.Handler):
+        def emit(self, record):
+            caught.append(f"{record.getMessage()} {record.__dict__}")
+
+    handler = Catch()
+    loggers = [logging.getLogger("book_rag"), logging.getLogger("book_rag.inference")]
+    for logger in loggers:
+        logger.addHandler(handler)
+    yield caught
+    for logger in loggers:
+        logger.removeHandler(handler)
+
+
+def test_ask_with_a_gemini_model_says_it_goes_to_google_and_names_the_reported_model(
+    container, library, capsys, tmp_path, gemini_client
+):
+    library.add(tmp_path)
+    gemini_client.script(FakeInteraction(text=CLOUD_ANSWER, model="gemini-a-001"))
+
+    out, err = ask(asking(container, library, openai_models(library, GEMINI_ENVIRON)), capsys, model="gemini-a")
+
+    assert err == [
+        "The question and the passages found go to Google: gemini-a. If it fails, fake-llm answers, locally."
+    ]
+    lines = out.splitlines()
+    assert lines[0].strip() == CLOUD_ANSWER
+    assert lines[-2] == "Answered by gemini-a-001 (Google)"
+    assert gemini_client.options["api_key"] == GEMINI_KEY
+    assert len(gemini_client.create_calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("reply", "words"),
+    [
+        (FakeInteraction(text="The passage says, word for word,", error_code="recitation"), RECITED),
+        (
+            FakeInteraction(error=gemini_status_error(gemini_errors.RateLimitError, 429, code="quota_exceeded")),
+            "its account is out of credit or over a spending or usage limit (quota_exceeded)",
+        ),
+        (
+            FakeInteraction(
+                error=gemini_status_error(
+                    gemini_errors.AuthenticationError, 401, code="authentication", message=f"Bad key {GEMINI_KEY}"
+                )
+            ),
+            "it refused the API key",
+        ),
+    ],
+    ids=["recitation after text", "quota", "refused key"],
+)
+def test_ask_with_a_failing_gemini_model_is_answered_by_the_local_one_and_the_key_is_nowhere(
+    container, library, capsys, tmp_path, gemini_client, records, reply, words
+):
+    library.add(tmp_path)
+    gemini_client.script(reply)
+
+    out, err = ask(asking(container, library, openai_models(library, GEMINI_ENVIRON)), capsys, model="gemini-a")
+
+    assert err[-1] == (
+        f"gemini-a (Google) failed: {words}. The text above is discarded: fake-llm answers from the start."
+    )
+    assert LOCAL_ANSWER in out and out.splitlines()[-2] == "Answered by fake-llm (local)"
+    assert GEMINI_KEY not in out + " ".join(err) + " ".join(records)
+    assert "Bad key" not in out + " ".join(err) + " ".join(records)
+
+
+def test_ask_with_a_name_google_doesnt_offer_lists_its_models(container, library, monkeypatch, capsys, gemini_client):
+    asked = asking(container, library, openai_models(library, GEMINI_ENVIRON))
+    monkeypatch.setattr(main, "build_container", lambda console_logs=False: asked)
+
+    with pytest.raises(SystemExit) as stopped:
+        main.main(["ask", "Where is the dog?", "--model", "gemini-x"])
+
+    assert stopped.value.code == (
+        "error: gemini-x isn't offered. Offered: fake-llm (local), gemini-a (Google), gemini-b (Google)."
+    )
+    assert gemini_client.calls == 0
+
+
+@pytest.mark.parametrize(
+    "environ",
+    [{}, {"ANTHROPIC_API_KEY": "sk-ant-test", "ANTHROPIC_MODELS": "claude-a"}, OPENAI_ENVIRON],
+    ids=["none", "claude", "openai"],
+)
+def test_without_geminis_settings_ask_prints_as_before_and_google_is_never_reached(
+    container, library, capsys, tmp_path, gemini_client, environ
+):
+    library.add(tmp_path)
+    models = openai_models(library, environ=environ)
+
+    out, err = ask(asking(container, library, models), capsys)
+
+    assert "Google" not in " ".join(f"{option.name} ({option.provider_label})" for option in models.offered())
+    assert out.splitlines()[0].strip() == LOCAL_ANSWER and err == []
+    assert gemini_client.options is None and gemini_client.calls == 0
+
+
+def test_summarize_with_a_gemini_model_says_the_chapter_goes_to_google_and_its_tokens(
+    container, library, capsys, tmp_path, gemini_client
+):
+    book = library.add(tmp_path)
+    gemini_client.script(FakeInteraction(text=CLOUD_ANSWER, model="gemini-b-001"))
+    models = openai_models(library, GEMINI_ENVIRON)
+
+    out, err = summarize(summarizing(container, library, models), capsys, book.book_id, model="gemini-b")
+
+    assert err[0] == "The chapter's text goes to Google: gemini-b. If it fails, fake-llm summarizes it, locally."
+    assert out.strip().startswith(CLOUD_ANSWER)
+    assert LAST_LINE.match(err[-1])
+    assert err[-1].endswith(", gemini-b-001 (Google), 120 tokens read and 40 generated")
+
+
+# Gemini in doctor (specs/012-gemini-provider, US4, FR-018)
+
+THREE = BOTH | GEMINI_ENVIRON
+
+
+def gemini_rows(results):
+    return [(row.name, row.ok, row.detail) for row in results if row.name.split()[0] == "gemini"]
+
+
+def test_doctor_checks_gemini_after_claude_and_openai_model_by_model(
+    library, openai_client, anthropic_client, gemini_client
+):
+    openai_client.script(FakeResponse(), models={"gpt-a": openai_model("gpt-a"), "gpt-b": openai_model("gpt-b")})
+    gemini_client.script(
+        FakeInteraction(), models={"gemini-a": gemini_model("gemini-a"), "gemini-b": gemini_model("gemini-b")}
+    )
+
+    results = health_of(library, THREE).run(providers=True)
+
+    names = [row.name for row in results if row.name.split()[0] in ("anthropic", "openai", "gemini")]
+    assert names == ["anthropic claude-a", "openai gpt-a", "openai gpt-b", "gemini gemini-a", "gemini gemini-b"]
+    assert gemini_rows(results) == [
+        ("gemini gemini-a", True, "Display gemini-a, 1048576 tokens in"),
+        ("gemini gemini-b", True, "Display gemini-b, 1048576 tokens in"),
+    ]
+    assert gemini_client.create_calls == []
+
+
+@pytest.mark.parametrize(
+    "refused",
+    [gemini_models_error(401, "UNAUTHENTICATED"), gemini_models_error(400, "INVALID_ARGUMENT", "API_KEY_INVALID")],
+    ids=["401", "API_KEY_INVALID"],
+)
+def test_a_key_google_refuses_is_one_failing_row_in_either_form(library, gemini_client, refused):
+    gemini_client.script(FakeInteraction(), models={"gemini-a": refused, "gemini-b": gemini_model("gemini-b")})
+
+    rows = gemini_rows(health_of(library, GEMINI_ENVIRON).run(providers=True))
+
+    assert rows == [("gemini", False, "Google refused the API key")]
+    assert gemini_client.get_calls == ["gemini-a"]
+
+
+def test_google_silent_is_one_failing_row_after_one_request(library, gemini_client):
+    request = httpx2.Request("GET", "https://generativelanguage.googleapis.com/v1beta/models/gemini-a")
+    silent = httpx2.ReadTimeout("timed out", request=request)
+    gemini_client.script(FakeInteraction(), models={"gemini-a": silent, "gemini-b": gemini_model("gemini-b")})
+
+    rows = gemini_rows(health_of(library, GEMINI_ENVIRON).run(providers=True))
+
+    assert rows == [("gemini", False, "Google sent nothing for 120 s")]
+    assert gemini_client.get_calls == ["gemini-a"]
+
+
+@pytest.mark.parametrize(
+    ("info", "words"),
+    [
+        (gemini_models_error(403, "PERMISSION_DENIED"), "Google rejected the request: PERMISSION_DENIED"),
+        (gemini_model("gemini-a", thinking=False), "Google describes it as not thinking, which the profile needs"),
+        (gemini_models_error(404, "NOT_FOUND"), "Google doesn't know this model"),
+    ],
+    ids=["403", "not thinking", "unknown"],
+)
+def test_a_rejected_unfit_or_unknown_gemini_model_fails_its_row_only(library, gemini_client, info, words):
+    gemini_client.script(FakeInteraction(), models={"gemini-a": info, "gemini-b": gemini_model("gemini-b")})
+
+    rows = gemini_rows(health_of(library, GEMINI_ENVIRON).run(providers=True))
+
+    assert rows == [
+        ("gemini gemini-a", False, words),
+        ("gemini gemini-b", True, "Display gemini-b, 1048576 tokens in"),
+    ]
+
+
+def test_one_gemini_setting_alone_is_a_failing_row_naming_the_other(library, gemini_client):
+    rows = gemini_rows(health_of(library, {"GEMINI_MODELS": "gemini-a"}).run(providers=True))
+
+    assert rows == [("gemini", False, "GEMINI_MODELS is set and GEMINI_API_KEY isn't: no model of Google's is offered")]
+    assert gemini_client.calls == 0
+
+
+def test_the_checks_that_run_on_their_own_leave_google_alone(library, gemini_client):
+    health_of(library, GEMINI_ENVIRON).run()
+
+    assert gemini_client.calls == 0
+
+
+def test_doctor_prints_geminis_rows_and_never_the_key(container, library, capsys, gemini_client):
+    refused = gemini_models_error(400, "INVALID_ARGUMENT", "API_KEY_INVALID", message=f"Key {GEMINI_KEY} is bad")
+    gemini_client.script(FakeInteraction(), models={"gemini-a": refused})
+    checked = dataclasses.replace(container, health=health_of(library, GEMINI_ENVIRON))
+
+    with pytest.raises(SystemExit) as stopped:
+        main._doctor(checked, argparse.Namespace(inference=False))
+
+    out = capsys.readouterr().out
+    assert stopped.value.code == 1
+    assert "[FAIL] gemini" in out and "Google refused the API key" in out
+    assert GEMINI_KEY not in out

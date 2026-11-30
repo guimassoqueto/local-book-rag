@@ -320,3 +320,44 @@ def test_openais_settings_ignore_anthropics():
     read = read_provider_credentials("openai", {"ANTHROPIC_API_KEY": "sk-ant", "ANTHROPIC_MODELS": "claude-a"})
 
     assert read.api_key is None and read.models == ()
+
+
+# Gemini's two settings, read as the others' are (specs/012, FR-001, FR-002)
+
+
+def test_geminis_settings_are_read_by_its_name():
+    read = read_provider_credentials("gemini", {"GEMINI_API_KEY": "AIza-test", "GEMINI_MODELS": "gemini-a,gemini-b"})
+
+    assert read.name == "gemini"
+    assert read.api_key.get_secret_value() == "AIza-test"
+    assert read.models == ("gemini-a", "gemini-b")
+
+
+def test_geminis_settings_left_out_or_empty_read_as_missing():
+    assert read_provider_credentials("gemini", {}).api_key is None
+    assert read_provider_credentials("gemini", {"GEMINI_API_KEY": "", "GEMINI_MODELS": " , "}).models == ()
+    assert read_provider_credentials("gemini", {"GEMINI_MODELS": "gemini-a"}).api_key is None
+
+
+def test_geminis_model_names_are_stripped_kept_once_in_order_and_compared_as_written():
+    read = read_provider_credentials("gemini", {"GEMINI_MODELS": " gemini-b , models/gemini-b,,gemini-b, Gemini-B "})
+
+    assert read.models == ("gemini-b", "models/gemini-b", "Gemini-B")
+
+
+def test_geminis_settings_ignore_googles_and_the_other_providers():
+    environ = {"GOOGLE_API_KEY": "AIza-google", "OPENAI_API_KEY": "sk-test", "OPENAI_MODELS": "gpt-a"}
+
+    read = read_provider_credentials("gemini", environ)
+
+    assert read.api_key is None and read.models == ()
+
+
+def test_the_shipped_configuration_holds_geminis_profile(settings):
+    profile = settings.cloud_profiles["gemini"]
+
+    assert profile.tokenizer.kind == "tiktoken" and profile.tokenizer.name == "o200k_base"
+    assert profile.context_size == 65536
+    assert profile.reasoning == "low"
+    assert profile.reasoning_tokens >= 4000
+    assert profile.request_timeout_seconds == 120

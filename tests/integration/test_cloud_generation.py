@@ -2,11 +2,11 @@
 reads its output.
 
 How a model's output is read is checked on the real models before they are trusted (constitution
-V; specs/008-cloud-llm-providers, SC-003, FR-033; specs/009-openai-provider, SC-003, FR-026). Each
-provider runs only when its two settings, such as ANTHROPIC_API_KEY and ANTHROPIC_MODELS, or
-OPENAI_API_KEY and OPENAI_MODELS, are both set in the shell that runs `make test-integration`, and
-is skipped on its own otherwise. Every test here is a paid request to the provider, a few cents per
-model.
+V; specs/008-cloud-llm-providers, SC-003, FR-033; specs/009-openai-provider, SC-003, FR-026;
+specs/012-gemini-provider, SC-003, FR-025). Each provider runs only when its two settings, such as
+ANTHROPIC_API_KEY and ANTHROPIC_MODELS, OPENAI_API_KEY and OPENAI_MODELS, or GEMINI_API_KEY and
+GEMINI_MODELS, are both set in the shell that runs `make test-integration`, and is skipped on its
+own otherwise. Every test here is a paid request to the provider, a few cents per model.
 
 The run also prints, for each model, the app's token estimate of each prompt beside the count the
 provider reported, and the largest ratio, which goes into the provider's profile and
@@ -243,3 +243,35 @@ def test_the_chapter_is_summarized_and_cited_by_lookup(settings, clouds, chunks,
     assert summary.strategy == "direct"
     assert summary.statements > 0 and summary.citations, summary.text
     assert summary.prompt_tokens > 0 and summary.completion_tokens > 0
+
+
+@pytest.mark.parametrize(("provider", "model"), [pair for pair in pairs() if pair.values[0] == "gemini"])
+def test_what_google_doesnt_document_is_printed(settings, clouds, chunks, provider, model):
+    """Prints, never asserts, what Google's pages leave out, for docs/decisions.md (specs/012,
+    research.md R3, R9): the final status, the four usage totals, from which the provider counts
+    the generated tokens, the codes of any error, and what the model's description lists."""
+    cloud = clouds[provider]
+    llm = cloud.model(model)
+    question = CASES["answerable"][0]["question"]
+    # The request exactly as the provider builds it, sent through its own client.
+    request = llm._request(question_answering_messages(question, chunks, None), parameters(settings))
+    final, errors = None, []
+    with cloud._client.interactions.create(**request, automatic_continuation=False) as events:
+        for event in events:
+            if event.event_type == "interaction.completed":
+                final = event.interaction
+            elif event.event_type == "error":
+                errors.append(event.error.code if event.error else None)
+            elif event.event_type == "step.start" and getattr(event.step, "error", None) is not None:
+                errors.append(event.step.error.details)
+    usage = final.usage if final else None
+    totals = {
+        field: getattr(usage, field, None)
+        for field in ("total_input_tokens", "total_output_tokens", "total_thought_tokens", "total_tokens")
+    }
+    print(f"\ngemini {model}: status {final.status if final else None}, model {final.model if final else None}")
+    print(f"  usage {totals}, errors {errors}")
+    info = cloud._client.models.get(model=model)
+    print(
+        f"  described: thinking {info.thinking}, input limit {info.input_token_limit}, actions {info.supported_actions}"
+    )

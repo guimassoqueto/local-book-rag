@@ -727,6 +727,9 @@ def save_as(library, book, summary_type, provider):
     if provider == "openai":
         metadata["model"] = "gpt-a-20261101"
         metadata["tokens"] = {"read": 17950, "generated": 1210}
+    if provider == "gemini":
+        metadata["model"] = "gemini-a-001"
+        metadata["tokens"] = {"read": 18102, "generated": 1290}
     path.write_text(json.dumps(metadata), encoding="utf-8")
     return path
 
@@ -784,3 +787,24 @@ def test_an_openai_summary_is_kept_as_it_was_with_no_request_to_openai(settings,
     assert report.summaries_kept == (f"{book.book_id}, chapter_01_brief (gpt-a-20261101, OpenAI)",)
     assert all(path.read_bytes() == content for path, content in kept.items())
     assert openai_client.calls == 0
+
+
+# Gemini's summaries (specs/012-gemini-provider, US2, FR-013, SC-006)
+
+
+@pytest.mark.parametrize(
+    "environ", [{}, {"GEMINI_API_KEY": "AIza-test-gemini", "GEMINI_MODELS": "gemini-a"}], ids=["unset", "set"]
+)
+def test_a_gemini_summary_is_kept_as_it_was_with_no_request_to_google(settings, tmp_path, gemini_client, environ):
+    library = Library(settings, tmp_path / "data", environ=environ)
+    book = library.add(tmp_path)
+    cloud = save_as(library, book, "brief", "gemini")
+    save_as(library, book, "standard", "ollama")
+    kept = {path: path.read_bytes() for path in (cloud, cloud.with_suffix(".md"))}
+
+    report = library.library.reindex_all(regenerate_summaries=True)
+
+    assert report.summaries_regenerated == 1
+    assert report.summaries_kept == (f"{book.book_id}, chapter_01_brief (gemini-a-001, Google)",)
+    assert all(path.read_bytes() == content for path, content in kept.items())
+    assert gemini_client.calls == 0

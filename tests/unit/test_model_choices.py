@@ -372,3 +372,159 @@ def test_a_sequence_may_mix_providers_in_any_order_and_ends_with_the_local_model
 def test_a_name_given_twice_across_providers_is_refused(settings):
     with pytest.raises(ModelChoiceError, match="gpt-a is given more than once"):
         both(settings).describe("gpt-a", ["claude-a", "gpt-a"])
+
+
+# Gemini beside Anthropic and OpenAI (specs/012-gemini-provider, FR-002, FR-003, FR-006, FR-007)
+
+THREE = BOTH | {"GEMINI_API_KEY": "AIza-test", "GEMINI_MODELS": "gemini-a,gemini-b"}
+
+
+def test_geminis_models_come_after_openais_each_in_its_lists_order(settings):
+    choices = ModelChoices(local_llm(), create_cloud_providers(settings, THREE, real_kinds()))
+
+    assert [(option.name, option.provider_label) for option in choices.offered()] == [
+        ("gpt-oss:20b", "local"),
+        ("claude-a", "Anthropic"),
+        ("claude-b", "Anthropic"),
+        ("gpt-a", "OpenAI"),
+        ("gpt-b", "OpenAI"),
+        ("gemini-a", "Google"),
+        ("gemini-b", "Google"),
+    ]
+
+
+def test_gemini_alone_offers_its_models_after_the_local_one_as_written(settings):
+    environ = {"GEMINI_API_KEY": "AIza-test", "GEMINI_MODELS": "gemini-a, models/gemini-a"}
+
+    choices = ModelChoices(local_llm(), create_cloud_providers(settings, environ, real_kinds()))
+
+    assert [option.name for option in choices.offered()] == ["gpt-oss:20b", "gemini-a", "models/gemini-a"]
+
+
+@pytest.mark.parametrize(
+    ("environ", "detail"),
+    [
+        (
+            {"GEMINI_MODELS": "gemini-a"},
+            "GEMINI_MODELS is set and GEMINI_API_KEY isn't: no model of Google's is offered",
+        ),
+        (
+            {"GEMINI_API_KEY": "AIza-test"},
+            "GEMINI_API_KEY is set and GEMINI_MODELS isn't: no model of Google's is offered",
+        ),
+    ],
+)
+def test_one_gemini_setting_alone_offers_nothing_and_is_a_failing_row(settings, environ, detail):
+    choices = ModelChoices(local_llm(), create_cloud_providers(settings, environ, real_kinds()))
+
+    assert not choices.has_cloud()
+    assert choices.setting_problems() == [ProviderCheck("gemini", False, detail)]
+
+
+@pytest.mark.parametrize(
+    ("reasoning", "message"),
+    [
+        (
+            None,
+            "cloud_profiles.gemini.reasoning in config/models.yaml is empty, but Google's profile must name an "
+            "effort (it takes: high, low, medium, minimal, xhigh)",
+        ),
+        (
+            "max",
+            "cloud_profiles.gemini.reasoning in config/models.yaml is 'max', which Google doesn't take "
+            "(it takes: high, low, medium, minimal, xhigh)",
+        ),
+    ],
+)
+def test_geminis_profile_must_name_a_level_google_takes_configured_or_not(settings, reasoning, message):
+    with pytest.raises(ConfigurationError, match=re.escape(message)):
+        create_cloud_providers(with_effort(settings, "gemini", reasoning), {}, real_kinds())
+
+
+@pytest.mark.parametrize("reasoning", ["minimal", "low", "medium", "high", "xhigh"])
+def test_geminis_profile_takes_each_of_its_levels(settings, reasoning):
+    setup = create_cloud_providers(with_effort(settings, "gemini", reasoning), THREE, real_kinds())
+
+    assert [provider.name for provider, _ in setup.providers] == ["anthropic", "openai", "gemini"]
+
+
+@pytest.mark.parametrize("other", ["ANTHROPIC_MODELS", "OPENAI_MODELS"])
+def test_a_name_offered_by_gemini_and_another_provider_stops_the_setup(settings, other):
+    environ = THREE | {other: "gemini-x", "GEMINI_MODELS": "gemini-x"}
+    first, second = sorted([other, "GEMINI_MODELS"], key=["ANTHROPIC_MODELS", "OPENAI_MODELS", "GEMINI_MODELS"].index)
+    message = (
+        f"gemini-x is allowed by both {first} and {second}, so a request naming it couldn't say which "
+        "provider it goes to. Remove it from one of them."
+    )
+
+    with pytest.raises(ConfigurationError, match=re.escape(message)):
+        create_cloud_providers(settings, environ, real_kinds())
+
+
+def test_a_gemini_name_that_is_the_local_models_stops_the_setup(settings):
+    environ = THREE | {"GEMINI_MODELS": "gpt-oss:20b"}
+    message = (
+        "gpt-oss:20b is in GEMINI_MODELS and is llm.model in config/models.yaml, the local model. "
+        "Remove it from GEMINI_MODELS."
+    )
+
+    with pytest.raises(ConfigurationError, match=re.escape(message)):
+        create_cloud_providers(settings, environ, real_kinds())
+
+
+def test_the_rules_log_nothing_when_they_pass_with_three_providers(settings, caplog):
+    with caplog.at_level(logging.DEBUG):
+        create_cloud_providers(settings, THREE, real_kinds())
+
+    assert caplog.records == []
+
+
+# Sequences across three providers (specs/012-gemini-provider, US3, FR-007)
+
+
+def three(settings):
+    return ModelChoices(local_llm(), create_cloud_providers(settings, THREE, real_kinds()))
+
+
+def test_a_gemini_models_fallbacks_hold_every_other_cloud_model_and_a_claude_models_hold_geminis(settings):
+    choices = three(settings)
+
+    assert [option.name for option in choices.fallback_options("gemini-a")] == [
+        "claude-a",
+        "claude-b",
+        "gpt-a",
+        "gpt-b",
+        "gemini-b",
+    ]
+    assert [option.name for option in choices.fallback_options("claude-a")] == [
+        "claude-b",
+        "gpt-a",
+        "gpt-b",
+        "gemini-a",
+        "gemini-b",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("model", "fallbacks", "sequence"),
+    [
+        ("gemini-a", ["claude-a"], [("gemini-a", "gemini"), ("claude-a", "anthropic"), ("gpt-oss:20b", "ollama")]),
+        ("claude-b", ["gemini-b"], [("claude-b", "anthropic"), ("gemini-b", "gemini"), ("gpt-oss:20b", "ollama")]),
+        (
+            "gpt-a",
+            ["gemini-a", "claude-a"],
+            [("gpt-a", "openai"), ("gemini-a", "gemini"), ("claude-a", "anthropic"), ("gpt-oss:20b", "ollama")],
+        ),
+    ],
+)
+def test_a_sequence_may_mix_three_providers_in_any_order_and_ends_with_the_local_model(
+    settings, model, fallbacks, sequence
+):
+    options = three(settings).describe(model, fallbacks)
+
+    assert [(option.name, option.provider) for option in options] == sequence
+
+
+def test_a_gemini_name_given_twice_across_providers_is_refused(settings):
+    with pytest.raises(ModelChoiceError, match="gemini-a is given more than once"):
+        three(settings).describe("gemini-a", ["claude-a", "gemini-a"])

@@ -22,7 +22,15 @@ from app.generation.summarization import ChapterSummarizer, _Run
 from app.storage.catalog import Book, BookCatalog, BookStatus
 from app.storage.repositories import SummaryDocuments
 from app.utils.logging import INFERENCE_LOGGER, configure_logging
-from tests.fakes import FakeChunks, FakeCloud, FakeLLM, FakeResponse, make_chunk, openai_status_error
+from tests.fakes import (
+    FakeChunks,
+    FakeCloud,
+    FakeInteraction,
+    FakeLLM,
+    FakeResponse,
+    make_chunk,
+    openai_status_error,
+)
 
 FINAL = """## Chapter overview
 The chapter explains how costs work in practice.
@@ -994,3 +1002,113 @@ def test_a_saved_openai_summary_records_its_provider_its_reported_model_and_its_
     )
     assert record["failed_attempts"] == []
     assert "sk-test-openai" not in json.dumps(record)
+
+
+# Gemini's models (specs/012-gemini-provider, US2, FR-009, FR-013)
+
+GEMINI_ENVIRON = {"GEMINI_API_KEY": "AIza-test-gemini", "GEMINI_MODELS": "gemini-a"}
+
+
+def gemini_window(settings, context_size):
+    """The settings, with Gemini's profile set to a given window."""
+    profile = settings.cloud_profiles["gemini"].model_copy(update={"context_size": context_size})
+    return settings.model_copy(update={"cloud_profiles": settings.cloud_profiles | {"gemini": profile}})
+
+
+def gemini_choices(settings, local):
+    from app.container import CLOUD_PROVIDERS
+
+    return ModelChoices(local, create_cloud_providers(settings, GEMINI_ENVIRON, CLOUD_PROVIDERS))
+
+
+def gemini_reply(**fields):
+    """A Gemini reply that read 900 tokens and generated 200, the thinking included."""
+    return FakeInteraction(
+        text=FINAL, input_tokens=900, output_tokens=150, thought_tokens=50, total_tokens=1100, **fields
+    )
+
+
+def test_a_gemini_model_summarizes_in_one_step_and_records_its_provider_and_tokens(
+    settings, catalog, tmp_path, gemini_client
+):
+    gemini_client.script(gemini_reply(model="gemini-a-001"))
+
+    service = summarizer(settings, gemini_choices(settings, FakeLLM([FINAL])), catalog, chapter(2, words=100), tmp_path)
+    summary = service.summarize("book_001", 4, "standard", model="gemini-a")
+
+    assert (summary.model, summary.provider, summary.attempts) == ("gemini-a-001", "gemini", ())
+    assert (summary.strategy, summary.steps) == ("direct", 1)
+    assert (summary.prompt_tokens, summary.completion_tokens) == (900, 200)
+    assert summary.citations and summary.statements
+    [request] = gemini_client.create_calls
+    assert request["model"] == "gemini-a" and request["store"] is False
+
+
+def test_a_gemini_model_summarizes_a_long_chapter_in_several_steps_its_tokens_summed(
+    settings, catalog, tmp_path, gemini_client
+):
+    small = gemini_window(settings, 8192)
+    gemini_client.script(gemini_reply(model="gemini-a"))
+
+    summary = summarizer(small, gemini_choices(small, FakeLLM([FINAL])), catalog, chapter(30), tmp_path)
+    summary = summary.summarize("book_001", 4, "standard", model="gemini-a")
+
+    steps = len(gemini_client.create_calls)
+    assert summary.strategy == "map_reduce" and summary.steps == steps > 1
+    assert (summary.prompt_tokens, summary.completion_tokens) == (900 * steps, 200 * steps)
+    assert summary.provider == "gemini" and summary.attempts == ()
+
+
+def test_a_step_stopped_for_recitation_hands_the_whole_summary_on(settings, catalog, tmp_path, gemini_client):
+    small = gemini_window(settings, 8192)
+    gemini_client.script(gemini_reply(model="gemini-a"), gemini_reply(model="gemini-a", error_code="recitation"))
+    local = FakeLLM(respond=lambda messages, parameters: FINAL)
+    progress = []
+
+    summary = summarizer(small, gemini_choices(small, local), catalog, chapter(30), tmp_path).summarize(
+        "book_001", 4, "standard", on_progress=progress.append, model="gemini-a"
+    )
+
+    assert (summary.model, summary.provider) == ("fake-llm", "ollama")
+    [attempt] = summary.attempts
+    assert (attempt.model, attempt.provider, attempt.reason, attempt.detail, attempt.step) == (
+        "gemini-a",
+        "gemini",
+        FailureReason.DECLINED,
+        "its reply repeated its source too closely",
+        2,
+    )
+    assert (
+        "gemini-a (Google) failed: it declined the request (its reply repeated its source too closely). "
+        "Starting again with fake-llm."
+    ) in progress
+    assert len(gemini_client.create_calls) == 2
+
+
+def test_a_saved_gemini_summary_records_its_provider_its_reported_model_and_its_tokens(
+    settings, catalog, tmp_path, gemini_client
+):
+    """specs/012-gemini-provider, SC-013, FR-013."""
+    gemini_client.script(gemini_reply(model="gemini-a-001"))
+    service = summarizer(settings, gemini_choices(settings, FakeLLM([FINAL])), catalog, chapter(2, words=100), tmp_path)
+
+    service.save(service.summarize("book_001", 4, "brief", model="gemini-a"))
+
+    record = json.loads((tmp_path / "summaries/book_001/chapter_04_brief.json").read_text(encoding="utf-8"))
+    assert (record["model"], record["provider"], record["tokens"]) == (
+        "gemini-a-001",
+        "gemini",
+        {"read": 900, "generated": 200},
+    )
+    assert record["failed_attempts"] == []
+    assert "AIza-test-gemini" not in json.dumps(record)
+
+
+def test_a_downloaded_gemini_summary_names_google(settings, catalog, tmp_path, gemini_client):
+    gemini_client.script(gemini_reply(model="gemini-a-001"))
+    service = summarizer(settings, gemini_choices(settings, FakeLLM([FINAL])), catalog, chapter(2, words=100), tmp_path)
+
+    text = service.summary_file(service.summarize("book_001", 4, "brief", model="gemini-a")).text
+
+    assert text.endswith("\n\n---\n\nWritten by `gemini-a-001`, a cloud model from Google.\n")
+    assert "AIza-test-gemini" not in text

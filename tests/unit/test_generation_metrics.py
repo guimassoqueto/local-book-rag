@@ -132,3 +132,66 @@ def test_every_client_of_openais_library_in_the_app_is_given_its_key_and_its_add
 
     assert {path for path, _ in calls} == {"evaluation/generation_metrics.py", "generation/openai_provider.py"}
     assert all("api_key=" in call and "base_url=" in call for _, call in calls)
+
+
+# Google's key stays with Gemini's provider (specs/012-gemini-provider, FR-017, SC-009)
+
+GOOGLE_VARIABLES = {
+    "GEMINI_API_KEY": "AIza-should-never-be-read",
+    "GOOGLE_API_KEY": "AIza-google-should-never-be-read",
+    "GOOGLE_GENAI_USE_VERTEXAI": "true",
+    "GOOGLE_GEMINI_BASE_URL": "http://elsewhere.example/",
+}
+
+
+def test_the_judges_client_reaches_ollama_whatever_googles_variables_say(monkeypatch):
+    import openai
+
+    for name, value in GOOGLE_VARIABLES.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-should-never-be-read")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+    built = []
+    real = openai.AsyncOpenAI
+
+    def recording(**options):
+        built.append(options)
+        return real(**options)
+
+    monkeypatch.setattr(openai, "AsyncOpenAI", recording)
+    config = JudgeConfig(model="m", embedding_model="e", max_tokens=100)
+    judge = RagasJudge(FakeLLM(["{}"]), PARAMETERS, config, "http://ollama:11434", 1.0)
+
+    assert judge._metrics
+
+    assert built == [{"base_url": "http://ollama:11434/v1", "api_key": "local", "timeout": 1.0}]
+
+
+def test_every_client_of_googles_library_in_the_app_is_pinned():
+    application = Path(__file__).resolve().parents[2] / "app"
+
+    calls = []
+    for path in application.rglob("*.py"):
+        source = path.read_text(encoding="utf-8")
+        for match in re.finditer(r"\bgenai\.Client\)?\(", source):
+            opening, depth = match.end() - 1, 0
+            for position in range(opening, len(source)):
+                depth += {"(": 1, ")": -1}.get(source[position], 0)
+                if depth == 0:
+                    calls.append((str(path.relative_to(application)), source[opening : position + 1]))
+                    break
+
+    assert {path for path, _ in calls} == {"generation/gemini_provider.py"}
+    for _, call in calls:
+        assert all(f"{argument}=" in call for argument in ("vertexai", "api_key", "debug_config", "http_options"))
+
+
+def test_chromadb_is_never_given_an_embedding_function_of_its_own():
+    """ChromaDB's Google embedding function reads GEMINI_API_KEY: the collections keep the app's
+    own embeddings (specs/012, FR-017)."""
+    source = (Path(__file__).resolve().parents[2] / "app" / "storage" / "chroma.py").read_text(encoding="utf-8")
+
+    calls = re.findall(r"\.(?:create_collection|get_collection|get_or_create_collection)\(", source)
+    assert calls
+    assert source.count("embedding_function=None") == len(calls)
+    assert "embedding_function=" not in source.replace("embedding_function=None", "")

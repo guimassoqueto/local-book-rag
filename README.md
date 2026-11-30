@@ -6,9 +6,9 @@ strategies can be compared under controlled conditions without touching the appl
 code.
 
 Everything runs on local infrastructure through Docker Compose, and the local model answers by
-default. Answers and chapter summaries can also come from a cloud model, Claude or one of OpenAI's
-GPT models, once its provider's API key is set and when you pick it for a request (see Cloud
-models). Nothing else leaves the machine.
+default. Answers and chapter summaries can also come from a cloud model, Claude, one of OpenAI's
+GPT models or one of Google's Gemini models, once its provider's API key is set and when you pick
+it for a request (see Cloud models). Nothing else leaves the machine.
 
 ## Requirements
 
@@ -462,22 +462,24 @@ server. Keeping a summary in the library, where `reindex-all --regenerate-summar
 
 ## Cloud models
 
-Answers and chapter summaries can come from Claude, through Anthropic's API, or from OpenAI's
-models, through OpenAI's API, beside the local model. Each provider takes two settings in `.env`,
-and both are needed:
+Answers and chapter summaries can come from Claude, through Anthropic's API, from OpenAI's
+models, through OpenAI's API, or from Google's Gemini models, through the Gemini API, beside the
+local model. Each provider takes two settings in `.env`, and both are needed:
 
 ```dotenv
 ANTHROPIC_API_KEY=sk-ant-...
 ANTHROPIC_MODELS=claude-sonnet-5-5,claude-opus-5-5
 OPENAI_API_KEY=sk-...
 OPENAI_MODELS=gpt-6-luna,gpt-6.1-terra,gpt-6.2-sol
+GEMINI_API_KEY=AIza...
+GEMINI_MODELS=gemini-4-carbon,gemini-4-argon,gemini-4-neon,gemini-4-hydrogen
 ```
 
 Each `*_MODELS` is the list of models the tabs and the commands offer, in that order, Claude's
-before OpenAI's. With one setting of a provider alone, none of its models is offered, the log says
-which one is missing, and so does `doctor`; each provider's settings decide its own models alone. A
-name that both providers offer, or that is also the local model's, stops the app at startup, since
-a request naming it couldn't say where it goes. **Setting or changing any of them takes `make up`,
+first, then OpenAI's, then Google's. With one setting of a provider alone, none of its models is
+offered, the log says which one is missing, and so does `doctor`; each provider's settings decide
+its own models alone. A name that two providers offer, or that is also the local model's, stops
+the app at startup, since a request naming it couldn't say where it goes. **Setting or changing any of them takes `make up`,
 which recreates the app container and empties the library** (see Running): add the books again
 afterwards, after `reset-everything`.
 
@@ -489,6 +491,20 @@ request a reasoning effort, which a model that doesn't reason refuses, failing e
 gets. OpenAI streams some models only to a verified organization (Settings, Organization, General,
 on platform.openai.com); such a model fails at once, saying so, and is never asked again without
 streaming.
+
+**Google's key and models.** The key is a Gemini API key from Google AI Studio
+(aistudio.google.com), not a Google One or Gemini app subscription, and Vertex AI, Google Cloud's
+route to the same models, isn't supported. Use a key from a project with billing enabled: on the
+free tier, Google may use what it is sent, a book's passages and your questions or a whole
+chapter, to improve its products, and people may read it, and the free tier doesn't serve some
+models at all, such as Gemini 4 Hydrogen, which then fail as rejected. AI Studio's Projects page,
+<https://aistudio.google.com/projects>, shows each project's tier. `GEMINI_MODELS` holds plain
+names, as Google's model pages give them, without `models/`, of Gemini 3 and later: Google's
+profile sends each request a thinking level, which Gemini 2.5, which takes a thinking budget
+instead, and Gemma models refuse, failing every request they get. The level must be one that every
+allowed model takes: the Gemini 4 models take `low`, `medium` and `high`, and none takes
+`minimal`, which passes startup, since Google's description of a model doesn't list its levels,
+and fails every request; the integration tests catch it.
 
 **What goes where.** The local model stays the default, on every page load and in every command.
 A cloud model answers only a request that picks it: the Model dropdown in the Chat or the
@@ -508,16 +524,43 @@ sent under its own terms for API data; read them before setting a key:
   a prompt for about 30 minutes to bill a repeat less, which no request can turn off. It trains on
   API data only if the organization has opted in to share it: check that setting in OpenAI's
   dashboard, since the app can't change it.
+- **Google**: the Gemini API's additional terms, <https://ai.google.dev/gemini-api/terms>, and its
+  Interactions API's storage, <https://ai.google.dev/gemini-api/docs/interactions>, as read on
+  2026-11-28. Each request asks Google not to store it (`store: false`): unasked, the Interactions
+  API keeps a request and its reply for 55 days on a project with billing, and one day on the free
+  tier, so that a later request can continue it. It enables no tool, such as Google Search, carries
+  no identifier of you or the library, and sends no safety setting, so Google's defaults apply,
+  which are off for Gemini 2.5 and later in every category a request can set
+  (<https://ai.google.dev/gemini-api/docs/safety-settings>); the filters no setting turns off still
+  apply. On a project with billing, Google doesn't use what it is sent to improve its products, and
+  logs prompts and replies for "a limited period of time", which the terms don't quantify, solely
+  to detect abuse. It caches the start of a prompt of at least 4,096 tokens on the Gemini 4 models
+  on its own, to bill a repeat less, for a time its page doesn't give
+  (<https://ai.google.dev/gemini-api/docs/caching>), and no request can turn that off. AI Studio can
+  also log a project's requests, 55 days by default, a setting of the project that a request's
+  storage choice doesn't control: check that both of its toggles, for the Interactions API and for
+  `generateContent`, are off in the Settings of the Logs dashboard,
+  <https://aistudio.google.com/logs>.
 
 **Fallbacks.** "If it fails, then" in a tab, or `--fallback`, repeated, in a command, lists other
-cloud models to ask in order, from either provider: Claude Sonnet, then an OpenAI model, for
-example. The local model ends every sequence, so a request always gets an answer unless the local
-model fails too. A model fails when its provider refuses the key, doesn't know the model, limits
-the rate, is down or overloaded, can't be reached, rejects or declines the request, sends nothing
-at all for 120 seconds, or when the model replies with no text; and, for OpenAI, when the account
-is out of credit or over a spending or usage limit, which OpenAI sends with the status of a rate
-limit but the app tells apart. A rate limit, an overload or a lost connection is tried again twice
-first, a few seconds apart; a silent model, or an account that can't pay, never is. The next model
+cloud models to ask in order, from any provider: a Gemini model, then Claude Sonnet, then an
+OpenAI model, for example. The local model ends every sequence, so a request always gets an answer
+unless the local model fails too. A model fails when its provider refuses the key, doesn't know the
+model, limits the rate, is down or overloaded, can't be reached, rejects or declines the request,
+sends nothing at all for 120 seconds, or when the model replies with no text; and, for OpenAI and
+Google, when the account is out of credit or over a spending or usage limit, which both send with
+the status of a rate limit but the app tells apart by their code. A rate limit, an overload or a
+lost connection is tried again twice first, a few seconds apart; a silent model, or an account that
+can't pay, never is. For Google:
+- **A reply that repeats its source too closely** is stopped by Google, which a book's own text can
+  cause: it is said as "it declined the request (its reply repeated its source too closely)", and
+  the next model answers. No request setting turns this off.
+- **A 403**, Google's `permission_denied`, is a rejection with its code, as OpenAI's is: the key
+  restricted to other APIs, blocked as leaked, the API not enabled on the project, or the project
+  needing verification or billing changes. Google's troubleshooting page says what to check for
+  each, <https://ai.google.dev/gemini-api/docs/troubleshooting>.
+- **A reply that Google leaves unfinished**, asking for another request to continue it, fails, and
+  is never continued, which would bill its input again. The next model
 starts from the beginning: the Chat tab removes the text the failed one wrote, and `ask` says on
 standard error that the text above is discarded. Each failure is said as it happens, and again
 with the answer or the summary. A reply cut off by its token limit, and an abstention, are
@@ -530,31 +573,42 @@ reasoning is the summary the provider returns, or "None came back". OpenAI's mod
 `low` that their profile sets, often don't reason at all on these tasks, so none comes back; a
 summary that does may be written in another language than the answer. If OpenAI refuses to
 summarize a model's reasoning, the request is sent once more without asking for it, and the answer
-stands.
+stands. Google's models return a summary of their thinking, which may also come in another
+language; its generated tokens count the reply's and the thinking's, each once.
 
 **Settings.** What every model of a provider shares is its profile in `config/models.yaml`,
-`cloud_profiles.anthropic` and `cloud_profiles.openai`: the window the app works with (64K tokens,
-far below the models' own, to cap what one request sends), the reasoning effort, the room set aside
-for reasoning, whether a reply without the marker is read again, and the timeout. An effort that a
-provider doesn't take stops the app at startup, and OpenAI's profile must name one. The task
-limits in `config/generation.yaml` apply, with the reasoning room added; their temperature
-doesn't, since the current Claude and GPT-6 models take no sampling setting. Tokens are counted
-with `o200k_base`:
+`cloud_profiles.anthropic`, `cloud_profiles.openai` and `cloud_profiles.gemini`: the window the app
+works with (64K tokens, far below the models' own, to cap what one request sends), the reasoning
+effort, Google's thinking level, the room set aside for reasoning, whether a reply without the
+marker is read again, and the timeout. An effort that a provider doesn't take stops the app at
+startup, and OpenAI's and Google's profiles must name one. The task limits in
+`config/generation.yaml` apply, with the reasoning room added; their temperature doesn't, since the
+current Claude and GPT-6 models take no sampling setting, and no request to Google sends one.
+Tokens are counted with `o200k_base`:
 - **Claude's** tokenizer isn't public, and Claude counts about one and a half times as many tokens
   for the same prompt, more than the safety margin absorbs: the 64K cap is about 100K of Claude's
   own tokens.
 - **OpenAI's** models counted 1.015 to 1.018 times the app's estimate on the integration tests'
   prompts, the messages' formatting, so the cap is about 64K of OpenAI's own tokens.
+- **Google's** tokenizer, the one Gemma's models share, isn't shipped: Gemini 4 Neon counted 1.133
+  to 1.146 times the app's estimate, more than the safety margin absorbs, so the 64K cap is about
+  75K of Google's own tokens.
 
-Nothing is lost to a miscount, since both APIs refuse a prompt that doesn't fit instead of cutting
-it, and the models' own windows are far larger. `doctor` checks that OpenAI knows each allowed
-model, but OpenAI's description of a model holds no window and no settings, so it can't tell
-whether a model takes the profile's effort: the first request finds out.
+Nothing is lost to a miscount, since every provider's API refuses a prompt that doesn't fit instead
+of cutting it, and the models' own windows are far larger. `doctor` checks that OpenAI knows each
+allowed model, but OpenAI's description of a model holds no window and no settings, so it can't
+tell whether a model takes the profile's effort: the first request finds out. Google's description
+says more: `doctor` fails a model's row when Google describes it as not thinking, as not
+generating text, or with an input limit below the profile's window, but not when it doesn't take
+the profile's level, which the description doesn't list.
 
 **Costs and the key.** Each provider bills each request, a failed one included. An answer from
 Claude without the no-evidence marker costs one more short call, since Claude Haiku 5.5 sometimes
-abstains in words and Anthropic's profile has `check_abstentions` on; OpenAI's is off, since its
-three models wrote the marker every time. A cloud summary's report shows the tokens it read and
+abstains in words and Anthropic's profile has `check_abstentions` on; OpenAI's and Google's are
+off, since their models wrote the marker every time. Google bills a reply's thinking as output, and
+the generated tokens shown count it. A Gemini API project pays from prepaid credit: when it runs
+out, every request fails, said as the account being out of credit (`payment_required`), and the next
+model answers; add credit in AI Studio's Billing. A cloud summary's report shows the tokens it read and
 generated, and those of each attempt that failed. The keys are in the app container's
 environment: anyone who can open the interface, or call its API, can spend them (see Deployment
 notes).
@@ -702,13 +756,18 @@ first look.
 - The app container gets the GPU too, for the reranker when it is configured
   to use it. torch comes from the CUDA 13.4 index: the RTX 5060 Ti is a Blackwell GPU, which
   builds for older CUDA versions cannot drive.
-- `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`, when set, are in the app container's environment:
-  `docker inspect` and `docker compose config` show them to anyone who can run Docker, and anyone
-  who can open the interface, or call its API, can spend them. Keep `GRADIO_BIND_ADDRESS` on
-  loopback unless everyone who can reach it may. The app writes the keys nowhere: not in a log, a
-  saved summary or a result, and no message shows any part of one. Only OpenAI's provider uses
-  `OPENAI_API_KEY`: every client of OpenAI's library in the app is given its key and its address,
-  so the benchmarks' judges, which reach Ollama through one, never read it.
+- `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `GEMINI_API_KEY`, when set, are in the app container's
+  environment: `docker inspect` and `docker compose config` show them to anyone who can run
+  Docker, and anyone who can open the interface, or call its API, can spend them. Keep
+  `GRADIO_BIND_ADDRESS` on loopback unless everyone who can reach it may. The app writes the keys
+  nowhere: not in a log, a saved summary or a result, and no message shows any part of one. Only
+  OpenAI's provider uses `OPENAI_API_KEY`: every client of OpenAI's library in the app is given its
+  key and its address, so the benchmarks' judges, which reach Ollama through one, never read it.
+  Only Google's provider uses `GEMINI_API_KEY`: its client is given the key, the Gemini API (never
+  Vertex AI), Google's address and API version, one attempt and no record mode, so none of the
+  variables Google's library reads on its own, such as `GOOGLE_API_KEY`, can change it, and no
+  other Google variable is passed to the container. ChromaDB's collections never take an embedding
+  function, so its Google one, which reads `GEMINI_API_KEY`, never runs.
 - `config/` is copied into the image, and nothing mounts it. `make up` applies a change by
   rebuilding, which empties the library (see Running). To keep the library, copy the change in
   and restart: `docker compose cp config/. app:/app/config`, then `docker compose restart app`.
@@ -727,9 +786,9 @@ first look.
 Unknown keys are errors, so a typo stops the app at startup instead of being ignored.
 Addresses and directories come from the environment; their defaults are the Compose
 service names. So do a cloud provider's key and allowed models, `ANTHROPIC_API_KEY` and
-`ANTHROPIC_MODELS` for Claude, `OPENAI_API_KEY` and `OPENAI_MODELS` for OpenAI, read apart from
-the rest, so that nothing that records the configuration, such as a benchmark's result, holds a
-key. A cloud model takes `config/generation.yaml`'s token limits but not its temperature; the rest
+`ANTHROPIC_MODELS` for Claude, `OPENAI_API_KEY` and `OPENAI_MODELS` for OpenAI, `GEMINI_API_KEY`
+and `GEMINI_MODELS` for Google, read apart from the rest, so that nothing that records the
+configuration, such as a benchmark's result, holds a key. A cloud model takes `config/generation.yaml`'s token limits but not its temperature; the rest
 of its settings are its provider's profile.
 
 ## Layout
