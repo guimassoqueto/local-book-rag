@@ -9,6 +9,11 @@ from types import SimpleNamespace
 import anthropic
 import httpx2
 import openai
+from google.genai import _interactions as gemini_errors
+from google.genai import errors as genai_errors
+from google.genai import interactions as gemini_types
+from google.genai import types as genai_types
+from google.genai._gaos.types.interactions.interactionsseevent import InteractionSSEEvent
 from openai.types import Model as OpenAIModel
 from openai.types.responses import (
     Response,
@@ -21,6 +26,7 @@ from openai.types.responses import (
     ResponseRefusalDeltaEvent,
     ResponseTextDeltaEvent,
 )
+from pydantic import TypeAdapter
 
 from app.generation.base import Generation, GenerationStats, TextDelta
 from app.ingestion.chunker import Chunk
@@ -698,4 +704,282 @@ class FakeOpenAIClient:
             raise info
         if info is None:
             raise openai_status_error(openai.NotFoundError, 404, code="model_not_found")
+        return info
+
+
+# Google's SDK, as far as the provider reads it (specs/012, research.md R1 to R4, R9). The events,
+# the interaction, its usage and the model's description are the installed SDK's own types,
+# validated, so that an SDK release that changes them fails here before it reaches the provider.
+
+GEMINI_REQUEST = httpx2.Request("POST", "https://generativelanguage.googleapis.com/v1beta/interactions")
+SIGNATURE = "ENCRYPTED-THOUGHT-SIGNATURE"
+
+
+def gemini_status_error(error_class, status, code=None, message="A message.", headers=None):
+    """An Interactions API error for an HTTP status, as the SDK raises it, with Google's code."""
+    response = httpx2.Response(status, request=GEMINI_REQUEST, headers=headers or {})
+    body = {"error": {"code": code, "message": message}}
+    return error_class(f"Error code: {status} - {body}", response=response, body=body)
+
+
+def gemini_rpc_error(error_class, status, name, reason=None, message="A message."):
+    """An Interactions API error in Google's older form, which it sends for a bad key: a list
+    holding the HTTP code, Google's status name and an ErrorInfo reason (research.md R4)."""
+    response = httpx2.Response(status, request=GEMINI_REQUEST)
+    details = [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": reason}] if reason else []
+    body = [{"error": {"code": status, "message": message, "status": name, "details": details}}]
+    return error_class(f"Error code: {status} - {body}", response=response, body=body)
+
+
+def gemini_connection_error():
+    return gemini_errors.APIConnectionError(request=GEMINI_REQUEST)
+
+
+def gemini_timeout_error():
+    return gemini_errors.APITimeoutError(request=GEMINI_REQUEST)
+
+
+def gemini_models_error(code, status, reason=None, message="A message."):
+    """What the Models API raises, as the SDK builds it: the HTTP code, Google's status, and the
+    reason in an ErrorInfo detail."""
+    details = [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": reason}] if reason else []
+    body = {"error": {"code": code, "message": message, "status": status, "details": details}}
+    error_class = genai_errors.ServerError if code >= 500 else genai_errors.ClientError
+    return error_class(code, body)
+
+
+def gemini_model(name, input_token_limit=1_048_576, supported_actions=("generateContent",), thinking=True):
+    """What `client.models.get()` returns for a model, built as the SDK's own type."""
+    return genai_types.Model(
+        name=f"models/{name}",
+        display_name=f"Display {name}",
+        input_token_limit=input_token_limit,
+        supported_actions=list(supported_actions) if supported_actions is not None else None,
+        thinking=thinking,
+    )
+
+
+@dataclass
+class FakeInteraction:
+    """One scripted interaction of `FakeGeminiClient`.
+
+    Attributes:
+        text: streamed word by word, with its whitespace, as text deltas of a model output step.
+        thinking: streamed before the text, word by word, as thought summary deltas.
+        signature: whether a thought signature delta comes with the thinking.
+        annotation: whether a text annotation delta comes after the text.
+        model: the model the interaction names; None names none.
+        input_tokens, output_tokens, thought_tokens: its usage.
+        total_tokens: its usage's total; None reports none.
+        status: the final interaction's status.
+        error_code: an `error` event's code, sent after the text.
+        step_error: a `Status`, as a dict, that a model output step started after the text carries.
+        final_step_error: a `Status`, as a dict, that a model output step of the completed
+            interaction carries, and nowhere else.
+        final: False ends the stream without `interaction.completed`.
+        status_only: with `final` False, the stream still sends its status update, then closes.
+        cancelled: an `interaction.cancelled` event, which the SDK can't parse, ends the stream.
+        error: an SDK error to raise.
+        error_after: how many step events come before `error`; None raises it when the request is
+            made.
+    """
+
+    text: str = "An answer [1]."
+    thinking: str = ""
+    signature: bool = True
+    annotation: bool = False
+    model: str | None = "gemini-test-1"
+    input_tokens: int = 120
+    output_tokens: int = 30
+    thought_tokens: int = 10
+    total_tokens: int | None = 160
+    status: str = "completed"
+    error_code: str | None = None
+    step_error: dict | None = None
+    final_step_error: dict | None = None
+    final: bool = True
+    status_only: bool = False
+    cancelled: bool = False
+    error: Exception | None = None
+    error_after: int | None = None
+
+
+def _gemini_usage(reply):
+    return {
+        "total_input_tokens": reply.input_tokens,
+        "total_output_tokens": reply.output_tokens,
+        "total_thought_tokens": reply.thought_tokens,
+        "total_tokens": reply.total_tokens,
+    }
+
+
+def _gemini_step_start(index, step):
+    return gemini_types.StepStart.model_validate({"event_type": "step.start", "index": index, "step": step})
+
+
+def gemini_events(reply):
+    """The events of a streamed interaction, in the order the API sends them: the start, the step
+    events, and the end."""
+    start = [
+        gemini_types.InteractionCreatedEvent.model_validate(
+            {
+                "event_type": "interaction.created",
+                "interaction": {"id": "int_1", "status": "in_progress", "model": reply.model},
+            }
+        )
+    ]
+    steps = []
+    if reply.thinking or reply.signature:
+        steps.append(_gemini_step_start(0, {"type": "thought"}))
+        steps += [
+            gemini_types.StepDelta.model_validate(
+                {
+                    "event_type": "step.delta",
+                    "index": 0,
+                    "delta": {"type": "thought_summary", "content": {"type": "text", "text": word + " "}},
+                }
+            )
+            for word in reply.thinking.split()
+        ]
+        if reply.signature:
+            steps.append(
+                gemini_types.StepDelta.model_validate(
+                    {
+                        "event_type": "step.delta",
+                        "index": 0,
+                        "delta": {"type": "thought_signature", "signature": SIGNATURE},
+                    }
+                )
+            )
+        steps.append(gemini_types.StepStop.model_validate({"event_type": "step.stop", "index": 0}))
+    steps.append(_gemini_step_start(1, {"type": "model_output"}))
+    steps += [
+        gemini_types.StepDelta.model_validate(
+            {"event_type": "step.delta", "index": 1, "delta": {"type": "text", "text": piece}}
+        )
+        for piece in re.findall(r"\s*\S+\s*", reply.text)
+    ]
+    if reply.annotation:
+        steps.append(
+            gemini_types.StepDelta.model_validate(
+                {
+                    "event_type": "step.delta",
+                    "index": 1,
+                    "delta": {"type": "text_annotation_delta", "annotations": []},
+                }
+            )
+        )
+    steps.append(gemini_types.StepStop.model_validate({"event_type": "step.stop", "index": 1}))
+    if reply.step_error is not None:
+        steps.append(_gemini_step_start(2, {"type": "model_output", "error": reply.step_error}))
+    end = []
+    if reply.error_code is not None:
+        end.append(
+            gemini_types.ErrorEvent.model_validate(
+                {"event_type": "error", "error": {"code": reply.error_code, "message": "A message."}}
+            )
+        )
+    if reply.cancelled:
+        unparsed = {"event_type": "interaction.cancelled", "interaction_id": "int_1"}
+        end.append(TypeAdapter(InteractionSSEEvent).validate_python(unparsed))
+    if reply.final or reply.status_only:
+        end.append(
+            gemini_types.InteractionStatusUpdate.model_validate(
+                {"event_type": "interaction.status_update", "interaction_id": "int_1", "status": reply.status}
+            )
+        )
+    if reply.final:
+        final_steps = [{"type": "model_output", "error": reply.final_step_error}] if reply.final_step_error else []
+        end.append(
+            gemini_types.InteractionCompletedEvent.model_validate(
+                {
+                    "event_type": "interaction.completed",
+                    "interaction": {
+                        "id": "int_1",
+                        "status": reply.status,
+                        "model": reply.model,
+                        "usage": _gemini_usage(reply),
+                        "steps": final_steps,
+                    },
+                }
+            )
+        )
+    return start, steps, end
+
+
+class _FakeInteractionStream:
+    def __init__(self, reply):
+        self.reply = reply
+        self.closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.close()
+        return False
+
+    def close(self):
+        self.closed = True
+
+    def __iter__(self):
+        start, steps, end = gemini_events(self.reply)
+        yield from start
+        for position, step in enumerate(steps):
+            if self.reply.error is not None and position == self.reply.error_after:
+                raise self.reply.error
+            yield step
+        if self.reply.error is not None and self.reply.error_after is not None:
+            raise self.reply.error
+        yield from end
+
+
+class FakeGeminiClient:
+    """The part of `google.genai.Client` that the provider uses, scripted, counting its calls.
+
+    Args:
+        interactions: the `FakeInteraction`s that `interactions.create()` gives, in order, the
+            last one repeating.
+        models: what `models.get()` returns per name, a model or an error to raise. A name missing
+            here is unknown, a 404.
+    """
+
+    def __init__(self, interactions=None, models=None):
+        self.scripted = list(interactions or [FakeInteraction()])
+        self.model_infos = dict(models or {})
+        self.options = None
+        self.create_calls = []
+        self.get_calls = []
+        self.interactions = SimpleNamespace(create=self._create)
+        self.models = SimpleNamespace(get=self._get)
+
+    def script(self, *interactions, models=None):
+        """Replaces the scripted interactions, and the models' descriptions when given."""
+        self.scripted = list(interactions)
+        if models is not None:
+            self.model_infos = dict(models)
+
+    def factory(self, **options):
+        """Stands for `google.genai.Client`: records the client's options and returns this client."""
+        self.options = options
+        return self
+
+    @property
+    def calls(self):
+        return len(self.create_calls) + len(self.get_calls)
+
+    def _create(self, **request):
+        self.create_calls.append(request)
+        reply = self.scripted.pop(0) if len(self.scripted) > 1 else self.scripted[0]
+        if reply.error is not None and reply.error_after is None:
+            raise reply.error
+        return _FakeInteractionStream(reply)
+
+    def _get(self, *, model, **options):
+        self.get_calls.append(model)
+        info = self.model_infos.get(model)
+        if isinstance(info, Exception):
+            raise info
+        if info is None:
+            raise gemini_models_error(404, "NOT_FOUND")
         return info

@@ -1408,3 +1408,83 @@ def test_openais_reasoning_is_labeled_a_summary_or_said_missing(settings):
     assert formatting.reasoning_label(openai_answer(), models) == "A summary of the reasoning, as OpenAI returns it"
     assert formatting.reasoning_text(openai_answer(), models) == "It weighs the passages."
     assert formatting.reasoning_text(openai_answer(thinking=""), models) == "None came back."
+
+
+# Gemini beside Anthropic and OpenAI (specs/012-gemini-provider, US3 and US4)
+
+GEMINI_KEY = "AIza-test-gemini"
+THREE_PROVIDERS = BOTH_PROVIDERS | {"GEMINI_API_KEY": GEMINI_KEY, "GEMINI_MODELS": "gemini-a,gemini-b"}
+
+
+def three_providers(settings):
+    """The local model, and Claude's, OpenAI's and Gemini's models, built as the container builds them."""
+    from app.container import CLOUD_PROVIDERS
+    from app.generation.factory import create_cloud_providers
+
+    local = FakeLLM(["A local answer [1]."], model="gpt-oss:20b")
+    return ModelChoices(local, create_cloud_providers(settings, THREE_PROVIDERS, CLOUD_PROVIDERS))
+
+
+@pytest.mark.parametrize(
+    ("model", "fallbacks", "notice"),
+    [
+        (
+            "gemini-a",
+            ["claude-a"],
+            "The question and the passages found go to Google: gemini-a, then Anthropic: claude-a. "
+            "If they fail, gpt-oss:20b answers, locally.",
+        ),
+        (
+            "gpt-a",
+            ["gemini-b", "claude-a"],
+            "The question and the passages found go to OpenAI: gpt-a, then Google: gemini-b, then Anthropic: "
+            "claude-a. If they fail, gpt-oss:20b answers, locally.",
+        ),
+        (
+            "gemini-b",
+            [],
+            "The question and the passages found go to Google: gemini-b. If it fails, gpt-oss:20b answers, locally.",
+        ),
+    ],
+)
+def test_a_sequence_across_three_providers_names_each_in_its_order(settings, model, fallbacks, notice):
+    options = three_providers(settings).describe(model, fallbacks)
+
+    assert formatting.model_notice(options, "question") == notice
+
+
+def test_a_gemini_models_summary_notice_speaks_of_the_chapter(settings):
+    options = three_providers(settings).describe("gemini-a", [])
+
+    assert formatting.model_notice(options, "summary") == (
+        "The chapter's text goes to Google: gemini-a. If it fails, gpt-oss:20b summarizes it, locally."
+    )
+
+
+def gemini_answer(thinking="It weighs the passages."):
+    """gemini-a's answer, as Google reported it, after gemini-b's reply recited its source."""
+    stats = make_stats(prompt_tokens=2000, completion_tokens=500, model="gemini-a-001", cloud=True)
+    attempt = Attempt("gemini-b", "gemini", FailureReason.DECLINED, "its reply repeated its source too closely")
+    generation = Generation("An answer [1].", thinking, stats, thinking_summarized=True)
+    answered = answer(thinking=thinking, model="gemini-a-001", provider="gemini", attempts=(attempt,))
+    return dataclasses.replace(answered, generation=generation)
+
+
+def test_the_research_tab_names_google_its_reported_model_and_what_it_doesnt_report(settings):
+    rows = formatting.run_markdown(gemini_answer(), "embedding-model", "reranker-model", three_providers(settings))
+
+    assert rows.splitlines()[2:4] == [
+        "| LLM | `gemini-a-001` (Google) |",
+        "| Failed first | `gemini-b` (Google): it declined the request (its reply repeated its source too closely) |",
+    ]
+    lines = rows.splitlines()
+    assert "| Model loading | unavailable |" in lines and "| Prompt processing | unavailable |" in lines
+    assert GEMINI_KEY not in rows
+
+
+def test_geminis_reasoning_is_labeled_a_summary_or_said_missing(settings):
+    models = three_providers(settings)
+
+    assert formatting.reasoning_label(gemini_answer(), models) == "A summary of the reasoning, as Google returns it"
+    assert formatting.reasoning_text(gemini_answer(), models) == "It weighs the passages."
+    assert formatting.reasoning_text(gemini_answer(thinking=""), models) == "None came back."

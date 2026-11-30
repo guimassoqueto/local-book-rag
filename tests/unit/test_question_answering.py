@@ -4,6 +4,7 @@ import logging
 import anthropic
 import openai
 import pytest
+from google.genai import _interactions as gemini_errors
 
 from app.errors import (
     AllModelsFailedError,
@@ -23,10 +24,12 @@ from app.utils.logging import INFERENCE_LOGGER, configure_logging
 from tests.fakes import (
     FakeAnthropicClient,
     FakeCloud,
+    FakeInteraction,
     FakeLLM,
     FakeReply,
     FakeResponse,
     anthropic_status_error,
+    gemini_status_error,
     make_chunk,
     openai_status_error,
 )
@@ -836,6 +839,171 @@ def test_both_providers_failing_leave_the_answer_to_the_local_model_listing_both
     answer = ask(settings, real_choices(settings, local(), BOTH_ENVIRON), model="claude-a", fallbacks=["gpt-a"])
 
     assert [(attempt.model, attempt.provider) for attempt in answer.attempts] == [
+        ("claude-a", "anthropic"),
+        ("gpt-a", "openai"),
+    ]
+    assert (answer.model, answer.text) == ("gpt-oss:20b", LOCAL_ANSWER)
+
+
+# Gemini's models through the service (specs/012-gemini-provider, US1 and US3)
+
+GEMINI_ENVIRON = {"GEMINI_API_KEY": "AIza-test-gemini", "GEMINI_MODELS": "gemini-a"}
+THREE_ENVIRON = BOTH_ENVIRON | GEMINI_ENVIRON
+
+
+def as_sent_to_google(messages):
+    """The prompt as Google's request carries it: the system messages as its instruction, the rest
+    as steps (research.md R2)."""
+    system = "\n\n".join(message.content for message in messages if message.role == "system")
+    steps = [
+        {
+            "type": "model_output" if message.role == "assistant" else "user_input",
+            "content": [{"type": "text", "text": message.content}],
+        }
+        for message in messages
+        if message.role != "system"
+    ]
+    return system, steps
+
+
+def test_a_gemini_model_gets_the_passages_and_exactly_the_prompt_the_local_one_would(settings, gemini_client):
+    found = ("First passage.", "Second passage.", "Third passage.")
+    gemini_client.script(FakeInteraction(text=CLOUD_ANSWER, model="gemini-a-001"))
+    local_llm = local()
+
+    by_local = ask(settings, ModelChoices.local_only(local()), found=found)
+    by_gemini = ask(settings, real_choices(settings, local_llm, GEMINI_ENVIRON), found=found, model="gemini-a")
+
+    assert [passage.chunk.chunk_id for passage in by_gemini.passages] == [
+        passage.chunk.chunk_id for passage in by_local.passages
+    ]
+    [request] = gemini_client.create_calls
+    assert (request["system_instruction"], request["input"]) == as_sent_to_google(by_local.messages)
+    # the final context the Research tab shows
+    assert (request["system_instruction"], request["input"]) == as_sent_to_google(by_gemini.messages)
+    assert request["store"] is False
+    assert (by_gemini.model, by_gemini.provider, by_gemini.attempts) == ("gemini-a-001", "gemini", ())
+    assert by_gemini.text.strip() == CLOUD_ANSWER
+    assert local_llm.calls == []
+
+
+def test_a_gemini_answers_citations_resolve_and_an_invented_one_is_reported(settings, gemini_client):
+    gemini_client.script(FakeInteraction(text="A claim [1], and an invented one [9]."))
+
+    answer = ask(settings, real_choices(settings, local(), GEMINI_ENVIRON), model="gemini-a")
+
+    [citation] = answer.citations
+    assert citation.reference == "Title, Chapter 4, Costs"
+    assert answer.invented_citations == (9,)
+
+
+def test_a_gemini_abstention_is_shown_as_one(settings, gemini_client):
+    gemini_client.script(FakeInteraction(text=f"{NO_EVIDENCE_MARKER} The passages don't say."))
+
+    answer = ask(settings, real_choices(settings, local(), GEMINI_ENVIRON), model="gemini-a")
+
+    assert answer.insufficient_evidence and answer.provider == "gemini" and answer.attempts == ()
+
+
+def test_a_recitation_after_text_withdraws_it_and_the_local_model_answers(settings, gemini_client):
+    gemini_client.script(FakeInteraction(text="Opportunity cost", error_code="recitation"))
+
+    events = events_of(settings, real_choices(settings, local(), GEMINI_ENVIRON), model="gemini-a")
+
+    kinds = [type(event).__name__ for event in events]
+    assert kinds[:4] == ["RetrievalResult", "TextDelta", "TextDelta", "AttemptFailed"]
+    failed = events[3]
+    assert (failed.attempt.model, failed.attempt.provider, failed.attempt.reason) == (
+        "gemini-a",
+        "gemini",
+        FailureReason.DECLINED,
+    )
+    assert failed.attempt.detail == "its reply repeated its source too closely"
+    assert events[-1].text == LOCAL_ANSWER and events[-1].provider == "ollama"
+
+
+def test_a_failed_gemini_attempts_thinking_is_not_the_answers(settings, gemini_client):
+    """The Research tab shows the reasoning of the model that answered (FR-014, FR-019)."""
+    gemini_client.script(FakeInteraction(text="Half", thinking="Private reasoning.", error_code="recitation"))
+    local_llm = FakeLLM([LOCAL_ANSWER], thinking="The local model's reasoning.")
+
+    answer = ask(settings, real_choices(settings, local_llm, GEMINI_ENVIRON), model="gemini-a")
+
+    assert answer.provider == "ollama"
+    assert "Private" not in answer.thinking
+
+
+def test_local_claude_and_openai_answers_make_no_request_to_google(
+    settings, gemini_client, openai_client, anthropic_client
+):
+    models = real_choices(settings, local(), THREE_ENVIRON)
+
+    ask(settings, models)
+    ask(settings, models, model="claude-a")
+    ask(settings, models, model="gpt-a")
+
+    assert gemini_client.calls == 0
+    assert anthropic_client.stream_calls and openai_client.create_calls
+
+
+# Sequences across three providers (US3, SC-007)
+
+
+def gemini_unknown():
+    return FakeInteraction(error=gemini_status_error(gemini_errors.NotFoundError, 404, code="model_not_found"))
+
+
+def test_a_failing_gemini_model_is_followed_by_a_claude_one_and_the_local_model_isnt_called(
+    settings, gemini_client, openai_client, anthropic_client
+):
+    gemini_client.script(gemini_unknown())
+    local_llm = local()
+
+    events = events_of(
+        settings, real_choices(settings, local_llm, THREE_ENVIRON), model="gemini-a", fallbacks=["claude-a"]
+    )
+
+    failed = [event for event in events if isinstance(event, AttemptFailed)]
+    assert [(event.attempt.provider, event.attempt.reason, event.next_model) for event in failed] == [
+        ("gemini", FailureReason.UNKNOWN_MODEL, "claude-a")
+    ]
+    assert events[-1].provider == "anthropic"
+    assert local_llm.calls == []
+
+
+def test_a_failing_openai_model_is_followed_by_a_gemini_one(settings, gemini_client, openai_client, anthropic_client):
+    openai_client.script(openai_unknown())
+    gemini_client.script(FakeInteraction(text=CLOUD_ANSWER, model="gemini-a"))
+    local_llm = local()
+
+    events = events_of(
+        settings, real_choices(settings, local_llm, THREE_ENVIRON), model="gpt-a", fallbacks=["gemini-a"]
+    )
+
+    failed = [event for event in events if isinstance(event, AttemptFailed)]
+    assert [(event.attempt.model, event.attempt.provider, event.next_model) for event in failed] == [
+        ("gpt-a", "openai", "gemini-a")
+    ]
+    assert (events[-1].model, events[-1].provider) == ("gemini-a", "gemini")
+    assert local_llm.calls == []
+
+
+def test_three_providers_failing_leave_the_answer_to_the_local_model_listing_them_in_order(
+    settings, gemini_client, openai_client, anthropic_client
+):
+    gemini_client.script(gemini_unknown())
+    anthropic_client.replies = [claude_unknown()]
+    openai_client.script(openai_unknown())
+
+    answer = ask(
+        settings,
+        real_choices(settings, local(), THREE_ENVIRON),
+        model="gemini-a",
+        fallbacks=["claude-a", "gpt-a"],
+    )
+
+    assert [(attempt.model, attempt.provider) for attempt in answer.attempts] == [
+        ("gemini-a", "gemini"),
         ("claude-a", "anthropic"),
         ("gpt-a", "openai"),
     ]

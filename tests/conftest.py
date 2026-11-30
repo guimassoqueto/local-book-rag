@@ -7,7 +7,7 @@ import yaml
 
 from app.config.loader import load_settings
 from app.config.settings import Settings
-from tests.fakes import FakeOpenAIClient
+from tests.fakes import FakeGeminiClient, FakeOpenAIClient
 
 PROJECT_CONFIG = Path(__file__).resolve().parents[1] / "config"
 
@@ -49,4 +49,18 @@ def openai_client(monkeypatch: pytest.MonkeyPatch) -> FakeOpenAIClient:
 
     client = FakeOpenAIClient()
     monkeypatch.setattr(openai, "OpenAI", client.factory)
+    return client
+
+
+@pytest.fixture
+def gemini_client(monkeypatch: pytest.MonkeyPatch) -> FakeGeminiClient:
+    """The client that every Gemini provider the test builds gets, as the container builds them.
+
+    It replaces `google.genai.Client`, which the provider calls, records the client's options, and
+    is scripted by the test (specs/012, research.md R10).
+    """
+    from google import genai
+
+    client = FakeGeminiClient()
+    monkeypatch.setattr(genai, "Client", client.factory)
     return client
