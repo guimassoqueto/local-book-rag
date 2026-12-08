@@ -104,7 +104,7 @@ public, it is fixed in a security advisory's temporary private fork (`AGENTS.md`
 ## Running
 
 ```bash
-make up            # build the app image and start Ollama, ChromaDB and the app
+make up            # build the app image, start Ollama, ChromaDB and the app, and wait until they're healthy
 make pull-models   # first run only: download the models named in config/models.yaml
 make doctor        # check the services, the models and the GPU
 ```
@@ -114,7 +114,7 @@ The interface is at <http://localhost:7860>. `docker compose exec app book-rag d
 
 | Command                 | Does                                                        |
 | ----------------------- | ----------------------------------------------------------- |
-| `make up`               | Build the app image and start the stack                     |
+| `make up`               | Build the image, start the stack, wait until it's healthy   |
 | `make down`             | Remove the containers, with the library and the models      |
 | `make logs`             | Follow the app's logs                                       |
 | `make pull-models`      | Download the configured models into Ollama                  |
@@ -126,8 +126,8 @@ The interface is at <http://localhost:7860>. `docker compose exec app book-rag d
 | `make commit`           | Commit through commitizen (conventional commit messages)    |
 | `make hooks`            | (Re)install the pre-commit and commit-msg hooks             |
 | `make update-hooks`     | Bump the pinned hook revisions in `.pre-commit-config.yaml` |
-| `make check-updates`    | List what `make update` would upgrade, changing nothing     |
-| `make update`           | Upgrade all dependencies to their latest versions           |
+| `make check-updates`    | List what `make update` would change, naming downgrades     |
+| `make update`           | Upgrade all dependencies, naming any that went down         |
 | `make speckit-upgrade`  | Regenerate Spec Kit's skills and scripts for a new version  |
 | `make reinstall`        | Delete `.venv` and run `make install` again                 |
 

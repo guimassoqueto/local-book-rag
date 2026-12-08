@@ -18,13 +18,19 @@ reinstall:
 	@rm -rf .venv
 	@$(MAKE) --no-print-directory install
 
-# Upgrade every dependency to its latest version, rewriting uv.lock.
-update:
-	@uv sync --all-extras --upgrade
+# uv lists a package an upgrade lowered like one it raised: this names each one after uv's lines.
+NAME_DOWNGRADES := uv run --no-sync python devtools/lock_downgrades.py
 
-# Show what `make update` would change, without changing anything.
+# Upgrade every dependency to its latest version, rewriting uv.lock, then install it, as
+# `uv sync --all-extras --upgrade` does in one step, and name any package that went down.
+update:
+	@out=$$(uv lock --upgrade 2>&1); status=$$?; printf '%s\n' "$$out"; [ $$status -eq 0 ] || exit $$status; \
+		uv sync --all-extras && printf '%s\n' "$$out" | $(NAME_DOWNGRADES)
+
+# Show what `make update` would change, without changing anything, and name any package that would go down.
 check-updates:
-	@uv lock --upgrade --dry-run
+	@out=$$(uv lock --upgrade --dry-run 2>&1); status=$$?; printf '%s\n' "$$out"; \
+		printf '%s\n' "$$out" | $(NAME_DOWNGRADES); exit $$status
 
 # Regenerate Spec Kit's files from the specify-cli in uv.lock: run it after `make update`
 # brings a new version, and review the diff. Each integration keeps its stored options
@@ -97,8 +103,10 @@ test:
 test-integration:
 	@uv run pytest -m integration
 
+# Returns once every service is healthy, so a command right after it doesn't meet a server still
+# starting, or fails if one isn't: up to the app's start period and health-check retries.
 up:
-	@docker compose up -d --build
+	@docker compose up -d --build --wait
 
 # Removes the containers, and with them the library, the vectors and the models: none is in a volume.
 down:
