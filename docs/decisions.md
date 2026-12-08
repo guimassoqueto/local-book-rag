@@ -335,6 +335,11 @@ abstention. It is on for gemma4:12b and qwen3.5:9b.
   check would reason on every answer.
 - **Never at the cost of an answer.** A verdict it can't read, a failed call, or a check too long
   for the context leaves the reply an answer, and is logged.
+- **Its tokens are logged with the reply's.** Its provider bills it, and the Claude models check
+  every reply without the marker. The request's events (`question answered`, and an ensemble's
+  member and synthesizer events) logged the reply's tokens alone, while the benchmark's rows
+  counted both, until `.specify/bugs/reply-check-tokens`. The Chat tab's details still describe
+  the reply's own inference, whose speed the check's tokens would distort.
 - **The first wording asked for ANSWER or ABSTENTION**, and both models took partial answers that
   say what is missing for abstentions: qwen3.5 10 of 25 known answers, gemma4 2. Asking whether
   the reply gives any of what was asked, with "someone" for who counting as nothing, fixed that.

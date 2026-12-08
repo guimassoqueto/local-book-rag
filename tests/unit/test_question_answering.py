@@ -34,6 +34,7 @@ from tests.fakes import (
     gemini_status_error,
     make_chunk,
     openai_status_error,
+    spending,
 )
 
 PASSAGE = ("Opportunity cost is what you give up.",)
@@ -502,6 +503,69 @@ def test_a_marked_reply_needs_no_check(settings):
 
     assert answer.insufficient_evidence
     assert len(llm.calls) == 1
+
+
+# The check's tokens (.specify/bugs/reply-check-tokens)
+
+
+def answered_event(tmp_path):
+    entries = [json.loads(line) for line in (tmp_path / "logs" / "app.jsonl").read_text().splitlines()]
+    logging.getLogger("book_rag").handlers.clear()
+    [event] = [entry for entry in entries if entry["message"] == "question answered"]
+    return event["prompt_tokens"], event["completion_tokens"]
+
+
+def test_an_answer_logs_its_reply_checks_tokens_with_its_own(settings, tmp_path):
+    configure_logging("INFO", "INFO", tmp_path / "logs", console=False)
+    llm = spending(checking([UNMARKED, "YES"]), (100, 20), (30, 2))
+
+    answer = ask(settings, llm, question="Who made the denunciation?")
+
+    assert answered_event(tmp_path) == (130, 22)
+    assert answer.tokens == (130, 22)
+    assert answer.check.text == "YES"
+    # The tab's details describe the answer's own inference.
+    assert (answer.generation.stats.prompt_tokens, answer.generation.stats.completion_tokens) == (100, 20)
+
+
+MARKED = f"{NO_EVIDENCE_MARKER} The source does not cover this."
+
+
+@pytest.mark.parametrize(
+    "llm",
+    [lambda: checking([MARKED, "YES"]), lambda: FakeLLM([UNMARKED, "YES"]), lambda: checking(["word " * 7000, "NO"])],
+    ids=["a marked reply", "a profile without the check", "a check too long"],
+)
+def test_an_answer_without_a_check_logs_its_own_tokens(settings, tmp_path, llm):
+    configure_logging("INFO", "INFO", tmp_path / "logs", console=False)
+
+    answer = ask(settings, spending(llm(), (100, 20), (30, 2)))
+
+    assert answer.check is None
+    assert answer.tokens == answered_event(tmp_path) == (100, 20)
+
+
+def test_a_failed_check_logs_the_replys_tokens(settings, tmp_path):
+    configure_logging("INFO", "INFO", tmp_path / "logs", console=False)
+
+    def respond(messages, parameters):
+        if len(llm.calls) > 1:
+            raise GenerationError("Ollama went away.")
+        return UNMARKED
+
+    llm = checking(respond=respond)
+
+    answer = ask(settings, llm)
+
+    assert answer.check is None
+    assert answer.tokens == answered_event(tmp_path) == (100, 20)
+    assert not answer.insufficient_evidence
+
+
+def test_an_answer_no_model_wrote_has_no_tokens(settings):
+    answer = ask(settings, checking(), found=())
+
+    assert answer.generation is None and answer.tokens is None
 
 
 def test_a_skipped_check_is_logged_without_any_text(settings, tmp_path):
@@ -1110,19 +1174,20 @@ def test_parameters_are_the_question_answering_tasks(settings):
     assert parameters.temperature == settings.generation.question_answering.temperature
 
 
-def test_reply_stream_yields_the_filtered_text_and_returns_the_generation_and_the_reply(settings):
+def test_reply_stream_yields_the_filtered_text_and_returns_the_generation_the_reply_and_its_check(settings):
     llm = FakeLLM([f"{NO_EVIDENCE_MARKER} The passages only say what it costs 【1】."])
     qa = service(settings, llm)
     chunks = [passage.chunk for passage in passages(*PASSAGE)]
     messages = question_answering_messages("What is opportunity cost?", chunks, None)
 
-    deltas, (generation, reply) = drain(qa.reply_stream(llm, "What is opportunity cost?", messages, chunks))
+    deltas, (generation, reply, check) = drain(qa.reply_stream(llm, "What is opportunity cost?", messages, chunks))
 
     assert all(isinstance(delta, TextDelta) for delta in deltas)
     assert "".join(delta.text for delta in deltas).strip() == "The passages only say what it costs [1]."
     assert reply.insufficient_evidence
     assert [citation.number for citation in reply.citations] == [1]
     assert generation.text.startswith(NO_EVIDENCE_MARKER)
+    assert check is None  # a marked reply needs none
     assert llm.calls[0] == (messages, qa.parameters())
 
 

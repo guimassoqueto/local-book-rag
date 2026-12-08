@@ -4,7 +4,7 @@ import hashlib
 import math
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 import anthropic
@@ -158,6 +158,20 @@ class FakeRuntime:
     def unload(self, model):
         self.unloaded.append(model)
         self.loaded = [entry for entry in self.loaded if entry.name != model]
+
+
+def spending(llm, *tokens):
+    """Have each of a fake model's calls report its own tokens read and generated, in order, the last
+    pair repeating: a reply and its check then count apart."""
+    generate = llm.generate
+
+    def generate_spending(messages, parameters):
+        generation = generate(messages, parameters)
+        read, generated = tokens[min(len(llm.calls), len(tokens)) - 1]
+        return replace(generation, stats=replace(generation.stats, prompt_tokens=read, completion_tokens=generated))
+
+    llm.generate = generate_spending
+    return llm
 
 
 def make_stats(prompt_tokens=100, completion_tokens=20, finish_reason="stop", model="fake-llm", cloud=False):

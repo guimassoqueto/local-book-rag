@@ -394,7 +394,8 @@ application shows the reply as an abstention: "The model found no answer in the 
 Some models sometimes abstain in words, without the marker: asked who did something, they reply
 that the passages say only "someone". With `check_abstentions: true` in a model's profile in
 `config/models.yaml`, the model reads each reply without the marker again, in one short call,
-and an abstention it finds is shown as one. It is on for `gemma4:12b` and `qwen3.5:9b`, where it
+and an abstention it finds is shown as one. The request's log counts that call's tokens with the
+reply's. It is on for `gemma4:12b` and `qwen3.5:9b`, where it
 took about a quarter of a second, and for the Claude models (see Cloud models). A check that
 fails, or can't be read, leaves the reply an answer. It can still take a partial answer for an
 abstention: `docs/decisions.md` has its measurements.
