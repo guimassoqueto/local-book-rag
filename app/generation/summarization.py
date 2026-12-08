@@ -14,6 +14,7 @@ import logging
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from pathlib import Path
 from time import perf_counter
 from typing import Any, Protocol
 
@@ -39,7 +40,6 @@ from app.generation.prompts import (
 from app.ingestion.chunker import Chunk, split_sentences
 from app.retrieval.bm25 import ChunkSource
 from app.storage.catalog import Book, BookCatalog
-from app.storage.repositories import SummaryDocuments
 from app.utils.logging import get_logger, log_event, operation
 
 logger = get_logger("generation.summaries")
@@ -60,6 +60,12 @@ _MIN_STATEMENT_WORDS = 5  # shorter lines are labels, with nothing to look up
 class SourceLocator(Protocol):
     def closest_chunk(self, statement: str, book_id: str, chapter_number: int) -> Chunk | None:
         """Find the chapter's passage nearest to a statement, or None if none is close enough."""
+        ...
+
+
+class SummaryStore(Protocol):
+    def save(self, book_id: str, name: str, text: str, metadata: dict[str, Any]) -> Path:
+        """Keep a summary and its record in the library: a change to it, which the application journals."""
         ...
 
 
@@ -148,7 +154,7 @@ class ChapterSummarizer:
         models: ModelChoices,
         catalog: BookCatalog,
         chunks: ChunkSource,
-        documents: SummaryDocuments,
+        documents: SummaryStore,
         locator: SourceLocator,
     ) -> None:
         self._config = settings.generation.summarization

@@ -27,6 +27,7 @@ from app.services.library_service import LibraryService
 from app.services.recovery_service import LibraryGuard
 from app.services.reset_service import ResetService
 from app.services.retrieval_service import RetrievalService
+from app.services.summary_service import JournaledSummaries, SummaryService
 from app.storage.catalog import BookCatalog
 from app.storage.chroma import ChromaServer
 from app.storage.repositories import OriginalDocuments, ProcessedDocuments, SummaryDocuments
@@ -50,6 +51,7 @@ class Library:
         self.processed = ProcessedDocuments(data / "processed")
         self.originals = OriginalDocuments(data / "original_books", data / "archive")
         self.summary_documents = SummaryDocuments(data / "summaries")
+        self.summary_store = JournaledSummaries(self.catalog, self.summary_documents)  # as the container's
         self.data = LibraryData(self.catalog, self.originals, self.processed, self.summary_documents, self.server)
         self.guard = LibraryGuard(data / "metadata" / "library.lock", self.data)
         self.indexes = IndexService(settings, self.catalog, self.server, self.runtime)
@@ -67,8 +69,9 @@ class Library:
         # As the container builds them: every provider kind known, those the environment sets offered.
         self.models = ModelChoices(self.llm, create_cloud_providers(settings, self.environ, CLOUD_PROVIDERS))
         self.summarizer = ChapterSummarizer(
-            settings, self.models, self.catalog, self.processed, self.summary_documents, self.retrieval
+            settings, self.models, self.catalog, self.processed, self.summary_store, self.retrieval
         )
+        self.saved_summaries = SummaryService(self.guard, self.summarizer)
         self.library = LibraryService(self.data, self.guard, self.ingestion, self.indexes, self.summarizer)
         self.resets = ResetService(self.data, self.guard)
 
