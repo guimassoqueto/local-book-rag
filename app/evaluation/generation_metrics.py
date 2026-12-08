@@ -14,6 +14,7 @@ from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
 from app.config.settings import JudgeConfig
+from app.errors import BenchmarkJudgeError
 from app.evaluation.retrieval_metrics import Evidence
 from app.generation.base import GenerationParameters, LLMProvider
 from app.ingestion.language import reply_language
@@ -113,9 +114,28 @@ class RagasJudge:
                 "correctness": AnswerCorrectness(llm=llm, embeddings=embeddings),
             }
 
+    def prepare(self) -> None:
+        """Build the metrics now, before anything they will judge is generated: a judge that can't be
+        built stops a run before it spends any generation time (.specify/bugs/judge-build-failure).
+
+        Raises:
+            BenchmarkJudgeError: ragas, or something its metrics need, can't be loaded or built.
+        """
+        self._built()
+
+    def _built(self) -> dict[str, Any]:
+        try:
+            return self._metrics
+        except Exception as exc:  # an import, embedding_factory, AsyncOpenAI: the environment, not a sample
+            raise BenchmarkJudgeError(f"The RAGAS judge can't be built: {type(exc).__name__}: {exc}") from exc
+
     def score(self, question: str, answer: str, contexts: Sequence[str], reference: str) -> JudgeScores:
-        """Judge one answer. A metric that fails gives None instead of stopping a long run."""
-        metrics = self._metrics
+        """Judge one answer. A metric that fails gives None instead of stopping a long run.
+
+        Raises:
+            BenchmarkJudgeError: the judge can't be built, which prepare() tells before a run.
+        """
+        metrics = self._built()
 
         def run(name: str, **inputs: Any) -> float | None:
             try:

@@ -1305,6 +1305,16 @@ per call. From 3.14.1 on, relevance went unscored in every answer of specs/013's
 with each run's own copy of the context so that its log lines keep the running operation's
 fields, and `close()` closes the client in that loop, then the loop.
 
+**The RAGAS judge is built before any model answers.** It imports ragas lazily, so that only a
+generation benchmark loads it and LangChain, and it used to do so at its first score, after a
+variant had answered every question. A judge that couldn't be built, as when a ragas release
+dropped what `ragas_llm.py` imports (iss-30k), ended the run there with a traceback, the
+generation time spent and nothing written (`.specify/bugs/judge-build-failure`). Now a generation
+run builds it right after opening its workspace, and one that can't be built stops the command
+with `error: The RAGAS judge can't be built: …`, before any model is called. A metric that fails
+on one answer is still left out and counted: that is a sample, while a judge that can't be built
+is the environment, and a run that can't judge can't measure what it is for.
+
 **Every cold start loads from the file cache.** Each model loads once before it is measured.
 Before, its first context size also timed the disk, so 16K looked faster to load than 8K.
 

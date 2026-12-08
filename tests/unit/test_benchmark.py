@@ -1,6 +1,7 @@
 import csv
 import json
 import re
+import sys
 import time
 from collections import Counter
 from dataclasses import replace
@@ -13,7 +14,13 @@ from pydantic import ValidationError
 from app.config.settings import EnvironmentSettings, JudgeConfig
 from app.container import Container
 from app.container import assemble as assemble_the_application
-from app.errors import ConfigurationError, GenerationError, ModelNotFoundError, ServiceUnavailableError
+from app.errors import (
+    BenchmarkJudgeError,
+    ConfigurationError,
+    GenerationError,
+    ModelNotFoundError,
+    ServiceUnavailableError,
+)
 from app.evaluation import benchmark
 from app.evaluation.benchmark import (
     BenchmarkRunner,
@@ -25,7 +32,7 @@ from app.evaluation.benchmark import (
     summarize,
 )
 from app.evaluation.dataset import CATEGORY_COUNTS, relevant_chunks
-from app.evaluation.generation_metrics import JudgeScores
+from app.evaluation.generation_metrics import JudgeScores, RagasJudge
 from app.evaluation.performance import PerformanceResult
 from app.evaluation.retrieval_metrics import (
     context_precision,
@@ -463,6 +470,9 @@ class FakeJudge:
     def __init__(self, llm, parameters, config, ollama_base_url, timeout):
         self.parameters = parameters
 
+    def prepare(self):
+        pass
+
     def score(self, question, answer, contexts, reference):
         return JudgeScores(faithfulness=1.0, answer_correctness=0.5, answer_relevance=None)
 
@@ -555,6 +565,58 @@ def test_a_generation_run_that_fails_still_closes_its_judge(lab, models, closing
         runner.run(experiment_of("generation", judge=JUDGE))
 
     assert [judge.closed for judge in closing_judges] == [True]
+
+
+# A judge that can't be built (.specify/bugs/judge-build-failure)
+
+
+@pytest.fixture
+def unbuildable_judge(monkeypatch):
+    """The real RAGAS judge, whose import of ragas fails as iss-30k's did. Records the judges built."""
+    built = []
+
+    class Recorded(RagasJudge):
+        def __init__(self, *arguments):
+            super().__init__(*arguments)
+            built.append(self)
+
+        def close(self):
+            self.closed = True
+            super().close()
+
+    monkeypatch.setattr(benchmark, "RagasJudge", Recorded)
+    monkeypatch.setitem(sys.modules, "ragas.metrics.collections", None)
+    return built
+
+
+@pytest.mark.parametrize("ensemble", [False, True], ids=["single model", "ensemble"])
+def test_a_generation_run_whose_judge_cant_be_built_stops_before_any_model_answers(
+    lab, models, unbuildable_judge, ensemble
+):
+    runner, *_ = lab
+    single = experiment_of("generation", judge=JUDGE)
+    experiment = ensemble_experiment("generation", "gemma4:12b") if ensemble else single
+
+    with pytest.raises(BenchmarkJudgeError, match=r"^The RAGAS judge can't be built: ModuleNotFoundError: "):
+        runner.run(experiment)
+
+    assert {model: llm.calls for model, (_, llm) in models.items()} == dict.fromkeys(models, [])
+    assert [judge.closed for judge in unbuildable_judge] == [True]
+
+
+def test_a_generation_run_builds_its_judge_before_any_model_answers(lab, models, monkeypatch):
+    runner, *_ = lab
+    calls_when_prepared = []
+
+    class Prepared(FakeJudge):
+        def prepare(self):
+            calls_when_prepared.append(sum(len(llm.calls) for _, llm in models.values()))
+
+    monkeypatch.setattr(benchmark, "RagasJudge", Prepared)
+
+    runner.run(experiment_of("generation", judge=JUDGE))
+
+    assert calls_when_prepared == [0]
 
 
 def test_an_abstention_records_whether_the_evidence_reached_the_model(lab, models):

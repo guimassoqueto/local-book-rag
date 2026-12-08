@@ -445,18 +445,6 @@ class BenchmarkRunner:
         """
         judge_config = _require_judge(experiment)
         workspace = self._open(self._settings)
-        questions = self._questions(limit)
-        self._say(f"retrieving contexts for {len(questions)} questions")
-        contexts = {
-            question.id: [
-                passage.chunk
-                for passage in workspace.container.retrieval.search(
-                    question.question, workspace.filters(question), workspace.settings.retrieval
-                ).passages
-            ]
-            for question in questions
-        }
-
         judge = RagasJudge(
             self._judge_llm(judge_config, workspace.container.runtime),
             _judge_parameters(judge_config),
@@ -465,6 +453,19 @@ class BenchmarkRunner:
             self._settings.ollama.request_timeout_seconds,
         )
         try:
+            # Before any model answers: a run that can't judge stops here (.specify/bugs/judge-build-failure).
+            judge.prepare()
+            questions = self._questions(limit)
+            self._say(f"retrieving contexts for {len(questions)} questions")
+            contexts = {
+                question.id: [
+                    passage.chunk
+                    for passage in workspace.container.retrieval.search(
+                        question.question, workspace.filters(question), workspace.settings.retrieval
+                    ).passages
+                ]
+                for question in questions
+            }
             computed: dict[str, dict[str, _Answered | _Failed]] = {}
             shared = self._shared(experiment)
             for variant in experiment.variants:

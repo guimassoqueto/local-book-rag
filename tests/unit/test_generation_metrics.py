@@ -1,11 +1,13 @@
 import asyncio
 import re
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from app.config.settings import JudgeConfig
+from app.errors import BenchmarkJudgeError
 from app.evaluation.generation_metrics import RagasJudge, abstention_is_correct, citation_accuracy, language_matches
 from app.generation.base import GenerationParameters
 from tests.fakes import FakeLLM
@@ -296,3 +298,42 @@ def test_chromadb_is_never_given_an_embedding_function_of_its_own():
     assert calls
     assert source.count("embedding_function=None") == len(calls)
     assert "embedding_function=" not in source.replace("embedding_function=None", "")
+
+
+# A judge that can't be built (.specify/bugs/judge-build-failure)
+
+
+def unbuildable(monkeypatch):
+    """A judge whose import of ragas fails, as iss-30k's did."""
+    monkeypatch.setitem(sys.modules, "ragas.metrics.collections", None)
+    config = JudgeConfig(model="m", embedding_model="e", max_tokens=100)
+    return RagasJudge(FakeLLM(["{}"]), PARAMETERS, config, "http://ollama:11434", 1.0)
+
+
+def test_a_judge_that_cant_be_built_says_why_when_prepared(monkeypatch):
+    judge = unbuildable(monkeypatch)
+
+    with pytest.raises(BenchmarkJudgeError) as raised:
+        judge.prepare()
+
+    assert str(raised.value).startswith(
+        "The RAGAS judge can't be built: ModuleNotFoundError: import of ragas.metrics.collections halted"
+    )
+    assert isinstance(raised.value.__cause__, ModuleNotFoundError)
+    judge.close()  # nothing to close: it never scored
+
+
+def test_a_judge_that_cant_be_built_raises_rather_than_scoring_none(monkeypatch):
+    # The per-metric None is for a sample the judge fails on; this is the environment.
+    with pytest.raises(BenchmarkJudgeError):
+        unbuildable(monkeypatch).score("Q?", "A.", ["A passage."], "A.")
+
+
+def test_a_prepared_judge_scores_with_the_metrics_it_built():
+    judge = judge_with(faithfulness=FakeMetric(1.0), correctness=FakeMetric(0.5), relevance=FakeMetric(0.25))
+
+    judge.prepare()
+    scores = judge.score("Q?", "A.", ["A passage."], "A.")
+
+    assert (scores.faithfulness, scores.answer_correctness, scores.answer_relevance) == (1.0, 0.5, 0.25)
+    judge.close()
