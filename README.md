@@ -892,7 +892,9 @@ that only coverage and a human reader caught.
 
 The judge runs at the widest context window (`generation.context.max_size`), with each experiment
 setting its reasoning. A metric the judge can't produce is left out and counted, in the
-`<metric>_samples` columns, instead of being scored as zero. If you change a judge, its prompts or
+`<metric>_samples` columns, instead of being scored as zero. A generation run builds its RAGAS
+judge before any model answers, and one that can't be built, say because ragas can't be imported,
+stops the command with an error before anything is generated. If you change a judge, its prompts or
 its reasoning, check first that it can still separate cases whose answer is known: see "A judge has
 to prove itself" in `docs/decisions.md`.
 
