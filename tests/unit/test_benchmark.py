@@ -418,11 +418,87 @@ def test_a_package_left_out_with_its_extra_is_recorded_as_missing(lab, monkeypat
             raise benchmark.metadata.PackageNotFoundError(name)
         return real_version(name)
 
+    real_distributions = benchmark.metadata.distributions
+
+    def distributions():
+        return [found for found in real_distributions() if found.metadata["Name"] != "ragas"]
+
     monkeypatch.setattr(benchmark.metadata, "version", version)
+    monkeypatch.setattr(benchmark.metadata, "distributions", distributions)
 
     report = json.loads((runner.run(retrieval_experiment()) / "results.json").read_text(encoding="utf-8"))
 
     assert report["environment"]["packages"]["ragas"] is None
+    assert "ragas" not in report["environment"]["installed"]
+
+
+# The packages a result records (.specify/bugs/judge-packages)
+
+
+def environment_of(runner):
+    return json.loads((runner.run(retrieval_experiment()) / "results.json").read_text(encoding="utf-8"))["environment"]
+
+
+def test_a_result_records_the_packages_its_numbers_pass_through(lab):
+    runner, *_ = lab
+
+    packages = environment_of(runner)["packages"]
+
+    passed_through = {
+        "instructor",
+        "openai",
+        "llama-index-llms-ollama",
+        "llama-index-embeddings-ollama",
+        "bm25s",
+        "pystemmer",
+        "py3langid",
+        "markdown",
+        "tiktoken",
+        "tokenizers",
+    }
+    assert passed_through <= packages.keys()
+    assert {name: packages[name] for name in passed_through} == {
+        name: benchmark.metadata.version(name) for name in passed_through
+    }
+
+
+class Distribution:
+    def __init__(self, name, version):
+        self.metadata = {"Name": name}
+        self.version = version
+
+
+def test_a_result_records_every_installed_distribution_under_its_normalized_name(lab, monkeypatch):
+    runner, *_ = lab
+    found = [
+        Distribution("PyYAML", "6.0.3"),
+        Distribution("pydantic_core", "2.41.5"),
+        Distribution("zope.interface", "8.0"),
+        Distribution("Markdown", "3.11.4"),
+        Distribution("markdown", "3.0"),  # later on the path: Python imports the first
+        Distribution(None, "1.0"),  # metadata without a name
+    ]
+    monkeypatch.setattr(benchmark.metadata, "distributions", lambda: iter(found))
+
+    installed = environment_of(runner)["installed"]
+
+    assert list(installed.items()) == [
+        ("markdown", "3.11.4"),
+        ("pydantic-core", "2.41.5"),
+        ("pyyaml", "6.0.3"),
+        ("zope-interface", "8.0"),
+    ]
+
+
+def test_a_result_records_the_judges_packages_among_those_installed(lab):
+    runner, *_ = lab
+
+    installed = environment_of(runner)["installed"]
+
+    assert list(installed) == sorted(installed)
+    assert {name: installed[name] for name in ("instructor", "openai", "pyyaml")} == {
+        name: benchmark.metadata.version(name) for name in ("instructor", "openai", "pyyaml")
+    }
 
 
 def test_the_environment_is_read_before_the_work_starts(lab, monkeypatch):

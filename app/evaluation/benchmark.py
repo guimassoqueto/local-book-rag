@@ -10,6 +10,7 @@ import csv
 import hashlib
 import json
 import platform
+import re
 import statistics
 import subprocess
 from collections import defaultdict
@@ -71,12 +72,24 @@ from app.utils.ollama_runtime import OllamaRuntime
 
 _SEED = 0
 _PERFORMANCE_CONTEXT_CHUNKS = 4
+# The packages a result's numbers pass through, read first when two runs differ. Every installed
+# distribution is recorded too, under "installed" (.specify/bugs/judge-packages).
 _TRACKED_PACKAGES = (
+    "bm25s",  # lexical retrieval
     "chromadb",
+    "instructor",  # the RAGAS judge's structured output
     "llama-index-core",
+    "llama-index-embeddings-ollama",  # every embedding
+    "llama-index-llms-ollama",  # every local model call: answers, summaries, judges
+    "markdown",  # every book's text
     "ollama",
+    "openai",  # the RAGAS judge's embeddings, and the OpenAI provider
+    "py3langid",  # language_consistency, and the language a prompt asks for
+    "pystemmer",  # lexical retrieval
     "ragas",
     "sentence-transformers",
+    "tiktoken",  # token counts: chunks and prompts
+    "tokenizers",  # token counts: chunks and prompts
     "torch",
     "transformers",
 )
@@ -980,6 +993,7 @@ class BenchmarkRunner:
             },
             "python": platform.python_version(),
             "packages": {name: _package_version(name) for name in _TRACKED_PACKAGES},
+            "installed": _installed_packages(),
             "commit": commit,
             "book_sha256": {
                 entry.key: file_checksum(path) if (path := self._root / "books" / entry.filename).is_file() else None
@@ -1259,6 +1273,18 @@ def _package_version(name: str) -> str | None:
         return metadata.version(name)
     except metadata.PackageNotFoundError:
         return None
+
+
+def _installed_packages() -> dict[str, str]:
+    """Every installed distribution's version, under its normalized name (PEP 503), sorted.
+
+    A name found twice on the path keeps its first version, the one Python imports.
+    """
+    installed: dict[str, str] = {}
+    for distribution in metadata.distributions():
+        if name := distribution.metadata["Name"]:
+            installed.setdefault(re.sub(r"[-_.]+", "-", name).lower(), distribution.version)
+    return dict(sorted(installed.items()))
 
 
 def _cpu_model() -> str | None:

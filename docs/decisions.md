@@ -1315,6 +1315,16 @@ with `error: The RAGAS judge can't be built: …`, before any model is called. A
 on one answer is still left out and counted: that is a sample, while a judge that can't be built
 is the environment, and a run that can't judge can't measure what it is for.
 
+**A result records every installed package.** Its `packages` listed seven, written down by hand in
+milestone 8: the judge's `instructor` and `openai`, the Ollama integrations every model call and
+embedding goes through, and the packages behind lexical retrieval, the language metric, ingestion
+and token counts were all installed already, and all left out. openai 3.14.1 stopped retrying the
+judge's reused connection, and every answer of specs/013's two generation runs went without
+relevance, with nothing in their results to say which openai they ran
+(`.specify/bugs/judge-packages`). Now `packages` holds the versions read first when two runs
+differ, the ones a result's numbers pass through, and `installed` every installed distribution,
+under its normalized name, so that a version no one thought to list can still be found.
+
 **Every cold start loads from the file cache.** Each model loads once before it is measured.
 Before, its first context size also timed the disk, so 16K looked faster to load than 8K.
 

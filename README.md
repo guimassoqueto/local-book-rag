@@ -837,8 +837,11 @@ off, the second run that checked this comparison.
 
 Results go to `benchmarks/results/<experiment>_<time>/`: `summary.csv`, `rows.csv` with every
 question, answer and summary, and `results.json`, which also records what a result means nothing
-without: the digest and quantization of each model, the Ollama and package versions, the hardware,
-the full configuration and the checksum of the dataset. A sampled run says so in `complete: false`.
+without: the digest and quantization of each model, the Ollama version, the hardware, the full
+configuration and the checksum of the dataset. Its `packages` are the versions of the packages its
+numbers pass through, the judge's `instructor` and `openai` among them, and `installed` lists every
+installed package, so that two runs can be compared down to their last dependency. A sampled run
+says so in `complete: false`.
 `rows.jsonl` grows as rows complete, so a run that dies after hours keeps what it did.
 
 ```bash
