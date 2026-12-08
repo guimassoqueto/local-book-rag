@@ -38,6 +38,7 @@ from app.generation.prompts import (
     verification_messages,
 )
 from app.ingestion.chunker import Chunk, split_sentences
+from app.ingestion.language import known_language
 from app.retrieval.bm25 import ChunkSource
 from app.storage.catalog import Book, BookCatalog
 from app.utils.logging import get_logger, log_event, operation
@@ -45,7 +46,21 @@ from app.utils.logging import get_logger, log_event, operation
 logger = get_logger("generation.summaries")
 
 _BOLD_HEADING = re.compile(r"^\s*\*\*\s*(#{1,6}\s[^*\n]+?)\s*\*\*[ \t]*(.*)$", re.MULTILINE)
-_REFERENCES = "\n\n## References\n\n"
+# The heading the references go under, in the summary's language as its section headings are
+# (.specify/bugs/english-only-strings). The model doesn't write it: the application appends it.
+_REFERENCES = {
+    "English": "References",
+    "Portuguese": "Referências",
+    "Spanish": "Referencias",
+    "French": "Références",
+    "German": "Quellen",
+    "Italian": "Riferimenti",
+}
+# The block _with_references() appends, under any of those headings, English included: summaries saved
+# before the headings followed the language keep it. Only a final block of reference lines matches.
+_REFERENCES_BLOCK = re.compile(
+    r"\n\n## (?:" + "|".join(map(re.escape, _REFERENCES.values())) + r")\n\n(?:- \[\d+\] [^\n]*(?:\n|\Z))+\s*\Z"
+)
 _LOOKUP_CITATION = re.compile(r" \[\d+\]")  # what cite() appends to a statement
 _COLLAPSE_FAN_IN = 3  # merging everything at once would squeeze a long chapter into one reply
 _PARTS_SEPARATOR = "\n\n---\n\n"
@@ -399,7 +414,7 @@ class ChapterSummarizer:
             chapter_title=run.chapter,
             summary_type=summary_type,
             language=run.language,
-            text=_with_references(cited_text, citations),
+            text=_with_references(cited_text, citations, run.language or run.book_language),
             citations=tuple(citations),
             chunks_total=len(chunks),
             chunks_covered=len(chunks) - run.lost_sources,
@@ -757,19 +772,22 @@ def _split_list_marker(text: str) -> tuple[str, str]:
     return "", text
 
 
-def _with_references(text: str, citations: Sequence[Citation]) -> str:
+def _with_references(text: str, citations: Sequence[Citation], language: str | None) -> str:
+    """A summary with its references under a heading in its language: the one asked for, or the book's
+    code. English when the application has no heading in it."""
     if not citations:
         return text
     lines = []
     for citation in citations:
         place = f"{citation.section_title}: " if citation.section_title else ""
         lines.append(f"- [{citation.number}] {place}“{citation.excerpt}”")
-    return f"{text.rstrip()}{_REFERENCES}" + "\n".join(lines)
+    heading = _REFERENCES.get(known_language(language) or "English", _REFERENCES["English"])
+    return f"{text.rstrip()}\n\n## {heading}\n\n" + "\n".join(lines)
 
 
 def without_references(text: str) -> str:
     """A summary as the model wrote it. The references quote the book, which the model didn't write."""
-    return text.split(_REFERENCES)[0]
+    return _REFERENCES_BLOCK.sub("", text)
 
 
 def _file_title(summary: ChapterSummary) -> str:

@@ -14,6 +14,7 @@ from app.errors import (
     ModelFailedError,
     ServiceUnavailableError,
 )
+from app.evaluation.generation_metrics import language_matches
 from app.generation.base import FINISHED_BY_LENGTH, Attempt, AttemptFailed, FailureReason, TextDelta
 from app.generation.choices import ModelChoices
 from app.generation.factory import CloudSetup, create_cloud_providers
@@ -273,6 +274,47 @@ def test_nothing_retrieved_answers_without_the_model(settings):
     assert answer.insufficient_evidence
     assert answer.generation is None
     assert llm.calls == []
+
+
+# The answer when nothing is retrieved, in the language a model would have answered in
+# (.specify/bugs/english-only-strings)
+
+NADA = "As fontes selecionadas não têm nenhum trecho que possa responder a esta pergunta."
+
+
+def test_nothing_retrieved_answers_in_the_question_language(settings):
+    answer = ask(settings, FakeLLM(["never used"]), "Por que Rubião enlouquece no fim do romance?", found=())
+
+    assert answer.text == NADA
+    assert answer.insufficient_evidence and answer.generation is None
+
+
+@pytest.mark.parametrize("language", ["Portuguese", "portuguese", " PORTUGUESE ", "pt", "pt-BR"])
+def test_nothing_retrieved_answers_in_the_language_chosen_by_name_or_code(settings, language):
+    answer = ask(settings, FakeLLM(["never used"]), found=(), language=language)
+
+    assert answer.text == NADA
+
+
+@pytest.mark.parametrize(
+    ("language", "code"),
+    [("English", "en"), ("Portuguese", "pt"), ("Spanish", "es"), ("French", "fr"), ("German", "de"), ("Italian", "it")],
+)
+def test_nothing_retrieved_reads_as_each_language(settings, language, code):
+    answer = ask(settings, FakeLLM(["never used"]), found=(), language=language)
+
+    assert language_matches(answer.text, code)
+
+
+@pytest.mark.parametrize(
+    ("question", "language"),
+    [("Por que Rubião enlouquece no fim do romance?", "Klingon"), ("Why?", None)],
+    ids=["a language it has no sentence in", "a question too short to tell"],
+)
+def test_nothing_retrieved_answers_in_english_otherwise(settings, question, language):
+    answer = ask(settings, FakeLLM(["never used"]), question, found=(), language=language)
+
+    assert answer.text == NOTHING_RETRIEVED
 
 
 def test_the_search_is_reported_first(settings):
