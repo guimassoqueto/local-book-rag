@@ -1242,6 +1242,16 @@ point got a verdict: a share of the rest would be a share of a different list.
 **Answer relevance asks for one question.** RAGAS sends its prompt three times by default, and a
 judge decoding greedily answers it three times the same: two calls per answer, for nothing.
 
+**The RAGAS judge keeps one event loop, and the benchmark closes it.** RAGAS's metrics are async,
+and the judge's embeddings go through one `AsyncOpenAI` client, whose pooled connections belong
+to the loop that opened them. Each metric used to run in its own `asyncio.run`, which closes its
+loop: relevance then reused the connection correctness had left, and failed with "Event loop is
+closed". openai retried any exception until 3.14.1, which hid the fault at the cost of a retry
+per call. From 3.14.1 on, relevance went unscored in every answer of specs/013's runs
+(`.specify/bugs/relevance-event-loop`). Now the judge runs every metric in one `asyncio.Runner`,
+with each run's own copy of the context so that its log lines keep the running operation's
+fields, and `close()` closes the client in that loop, then the loop.
+
 **Every cold start loads from the file cache.** Each model loads once before it is measured.
 Before, its first context size also timed the disk, so 16K looked faster to load than 8K.
 

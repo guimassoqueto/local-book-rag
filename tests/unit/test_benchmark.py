@@ -466,6 +466,9 @@ class FakeJudge:
     def score(self, question, answer, contexts, reference):
         return JudgeScores(faithfulness=1.0, answer_correctness=0.5, answer_relevance=None)
 
+    def close(self):
+        pass
+
 
 def experiment_of(kind, **fields):
     variant = VariantConfig(name="candidate", overrides={"llm": {"model": "gemma4:12b"}})
@@ -509,6 +512,49 @@ def test_a_generation_run_reports_every_answer(lab, models):
     assert row["evidence_in_context"] == 1.0
     assert "ranking" not in row and "context" not in row  # its search records nothing new
     assert json.loads((directory / "rows.jsonl").read_text(encoding="utf-8"))["question"] == "q1"
+
+
+class ClosingJudge(FakeJudge):
+    built = []
+
+    def __init__(self, *arguments):
+        super().__init__(*arguments)
+        self.closed = False
+        ClosingJudge.built.append(self)
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.fixture
+def closing_judges(monkeypatch):
+    """The judges a run builds, which record whether it closed them."""
+    monkeypatch.setattr(ClosingJudge, "built", [])
+    monkeypatch.setattr(benchmark, "RagasJudge", ClosingJudge)
+    return ClosingJudge.built
+
+
+def test_a_generation_run_closes_its_judge(lab, models, closing_judges):
+    # Its event loop and the embeddings' client (.specify/bugs/relevance-event-loop).
+    runner, *_ = lab
+
+    runner.run(experiment_of("generation", judge=JUDGE))
+
+    assert [judge.closed for judge in closing_judges] == [True]
+
+
+def test_a_generation_run_that_fails_still_closes_its_judge(lab, models, closing_judges, monkeypatch):
+    runner, *_ = lab
+
+    def interrupted(*arguments):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ClosingJudge, "score", interrupted)
+
+    with pytest.raises(KeyboardInterrupt):
+        runner.run(experiment_of("generation", judge=JUDGE))
+
+    assert [judge.closed for judge in closing_judges] == [True]
 
 
 def test_an_abstention_records_whether_the_evidence_reached_the_model(lab, models):

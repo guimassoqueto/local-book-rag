@@ -464,38 +464,45 @@ class BenchmarkRunner:
             self._environment.ollama_base_url,
             self._settings.ollama.request_timeout_seconds,
         )
-        computed: dict[str, dict[str, _Answered | _Failed]] = {}
-        shared = self._shared(experiment)
-        for variant in experiment.variants:
-            if variant.ensemble is not None:
-                self._run_ensemble_generation(variant, questions, contexts, workspace, judge, computed, shared, rows)
-                continue
-            settings = apply_overrides(self._settings, variant.overrides)
-            answers = self._replies(variant.name, settings, questions, contexts, workspace.container.runtime, computed)
-            for position, question in enumerate(questions, start=1):
-                self._say(f"{variant.name}: judging {position} of {len(questions)}")
-                chunks = contexts[question.id]
-                answered = answers[question.id]
-                row = {
-                    "variant": variant.name,
-                    "question": question.id,
-                    "book": question.book,
-                    "category": question.category,
-                    "model": settings.llm.model,
-                    "failed": isinstance(answered, _Failed),
-                    # Every row has its tokens: an answer's with its reply check's, which its provider bills,
-                    # and a failed reply's, those it spent before it failed, null when it gave none, as an
-                    # ensemble's member counts them (FR-031, contracts/benchmark.md).
-                    "prompt_tokens": answered.prompt_tokens,
-                    "completion_tokens": answered.completion_tokens,
-                }
-                if isinstance(answered, _Answered):
-                    stats = answered.generation.stats
-                    row |= self._judge_answer(question, answered.reply, chunks, judge, workspace)
-                    row["answer"] = answered.reply.text
-                    row["tokens_per_second"] = stats.tokens_per_second
-                    row["total_seconds"] = stats.total_seconds
-                rows.append(row)
+        try:
+            computed: dict[str, dict[str, _Answered | _Failed]] = {}
+            shared = self._shared(experiment)
+            for variant in experiment.variants:
+                if variant.ensemble is not None:
+                    self._run_ensemble_generation(
+                        variant, questions, contexts, workspace, judge, computed, shared, rows
+                    )
+                    continue
+                settings = apply_overrides(self._settings, variant.overrides)
+                answers = self._replies(
+                    variant.name, settings, questions, contexts, workspace.container.runtime, computed
+                )
+                for position, question in enumerate(questions, start=1):
+                    self._say(f"{variant.name}: judging {position} of {len(questions)}")
+                    chunks = contexts[question.id]
+                    answered = answers[question.id]
+                    row = {
+                        "variant": variant.name,
+                        "question": question.id,
+                        "book": question.book,
+                        "category": question.category,
+                        "model": settings.llm.model,
+                        "failed": isinstance(answered, _Failed),
+                        # Every row has its tokens: an answer's with its reply check's, which its provider
+                        # bills, and a failed reply's, those it spent before it failed, null when it gave
+                        # none, as an ensemble's member counts them (FR-031, contracts/benchmark.md).
+                        "prompt_tokens": answered.prompt_tokens,
+                        "completion_tokens": answered.completion_tokens,
+                    }
+                    if isinstance(answered, _Answered):
+                        stats = answered.generation.stats
+                        row |= self._judge_answer(question, answered.reply, chunks, judge, workspace)
+                        row["answer"] = answered.reply.text
+                        row["tokens_per_second"] = stats.tokens_per_second
+                        row["total_seconds"] = stats.total_seconds
+                    rows.append(row)
+        finally:
+            judge.close()  # its event loop and the embeddings' client (.specify/bugs/relevance-event-loop)
 
     def _replies(
         self,
