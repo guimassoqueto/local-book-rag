@@ -44,6 +44,12 @@ the upload limit. `delete_cache=(600, 3000)` also removes the copies older than 
 10, so none waits for a restart. Gradio 6.32 sweeps uploads with the rest: `upload_file_set` is
 one of the `temp_file_sets` that its sweep goes through.
 
+**`make up` waits for a healthy stack.** It returned as soon as the containers had started, so
+`make up && make pull-models`, the first run's commands, met a server still starting: both opened
+the new catalog at once, and one failed (`.specify/bugs/catalog-first-start-race`, fixed in the
+catalog). `--wait` returns once every service's health check passes, and fails if one doesn't,
+which for the app is after its 60 s start period and ten checks 15 s apart.
+
 **CUDA 13.4 torch.** The RTX 5060 Ti is a Blackwell GPU, which older CUDA builds can't drive.
 
 ## Dependencies
@@ -65,6 +71,11 @@ the generation benchmark couldn't judge. The bound is a constraint, like the one
 dependency lists stay unpinned, and 0.4.4 is the version the judges were verified on. It holds
 `jiter` below 0.19 for the whole project, `anthropic` and `openai` included, until `instructor`
 lifts its cap: one lock resolves every extra together.
+
+**`make update` and `make check-updates` name what went down.** uv lists a downgrade like an
+upgrade, `Update ragas v0.4.4 -> v0.3.1` among fifteen others, and #27 kept it unread. An upgrade
+lowers a package only when the resolver gives it up, so `devtools/lock_downgrades.py` reads uv's
+lines and names each one after them, comparing versions as PEP 440 orders them.
 
 **LangChain is only here through ragas**, in the `evaluation` extra.
 
