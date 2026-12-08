@@ -442,7 +442,7 @@ class EnsembleAnswering:
             yield FinalStarted(synthesizer.model, synthesizer.provider, True, len(answers))
             asked = True
             log.write_all({index: answer_letter(position) for position, index in enumerate(order)})
-            generation, reply = yield from self._questions.reply_stream(synthesizer, question, prompt, chunks)
+            generation, reply, check = yield from self._questions.reply_stream(synthesizer, question, prompt, chunks)
         except BookRagError as error:
             failed = self._ended(question, result, passages, panel, done, order, outcome, started)
             failure = failed_attempt(synthesizer, error, **_billed(error))
@@ -465,6 +465,7 @@ class EnsembleAnswering:
             total_seconds=perf_counter() - started,
             model=generation.stats.model,
             provider=synthesizer.provider,
+            check=check,
         )
         answer = self._ended(
             question, result, passages, panel, done, order, EnsembleOutcome.SYNTHESIZED, started, final
@@ -519,7 +520,7 @@ class EnsembleAnswering:
         def task(emit: Callable[[object], None]) -> MemberAnswer:
             started = perf_counter()
             try:
-                generation, reply = _relay(self._questions.reply_stream(llm, question, messages, chunks), emit)
+                generation, reply, check = _relay(self._questions.reply_stream(llm, question, messages, chunks), emit)
             except BookRagError as error:
                 errors[index] = error
                 failure = failed_attempt(llm, error, **_billed(error))
@@ -551,6 +552,7 @@ class EnsembleAnswering:
                     total_seconds=seconds,
                     model=generation.stats.model,
                     provider=llm.provider,
+                    check=check,
                 )
                 outcome = MemberOutcome.ABSTAINED if reply.insufficient_evidence else MemberOutcome.ANSWERED
                 member = MemberAnswer(index, llm.model, llm.provider, outcome, answer, None, seconds)
@@ -625,17 +627,18 @@ class EnsembleAnswering:
 
     def _log(self, execution_id: str, panel: Panel, answer: EnsembleAnswer) -> None:
         """The request's end, once: its numbers, never a text (FR-034). Its tokens are the
-        synthesizer's, a reply's that came back without text included, which was billed too; none
-        when it wasn't asked: the local model alone logs its own, in its `question answered` event."""
+        synthesizer's, its reply check's included, and a reply's that came back without text, which
+        was billed too; none when it wasn't asked: the local model alone logs its own, in its
+        `question answered` event."""
         final = answer.final
         synthesized = answer.outcome is EnsembleOutcome.SYNTHESIZED and final is not None
-        stats = final.generation.stats if synthesized and final.generation is not None else None
+        tokens = final.tokens if synthesized and final is not None else None
         outcomes = [member.outcome for member in answer.members]
         # A failed synthesizer's reason, as a failed member's is in its event.
         failure = answer.synthesizer_failure
         failed = {"reason": failure.reason.value} if failure is not None else {}
-        if stats is not None:
-            spent = (stats.prompt_tokens, stats.completion_tokens)
+        if tokens is not None:
+            spent: tuple[int | None, int | None] = tokens
         else:
             spent = (failure.prompt_tokens, failure.completion_tokens) if failure is not None else (None, None)
         log_event(
@@ -661,9 +664,9 @@ class EnsembleAnswering:
 
 
 def _relay(
-    stream: Generator[TextDelta, None, tuple[Generation, Reply]], emit: Callable[[object], None]
-) -> tuple[Generation, Reply]:
-    """Run a reply's stream in a member's thread: each piece of its text emitted, its reply returned."""
+    stream: Generator[TextDelta, None, tuple[Generation, Reply, Generation | None]], emit: Callable[[object], None]
+) -> tuple[Generation, Reply, Generation | None]:
+    """Run a reply's stream in a member's thread: each piece of its text emitted, what it returns returned."""
     while True:
         try:
             delta = next(stream)
@@ -682,10 +685,11 @@ def _billed(error: BookRagError) -> dict[str, int]:
 
 def _log_member(execution_id: str, member: MemberAnswer, letter: str | None) -> None:
     """A member's end: its numbers, and its letter when its answer was sent, never a text (FR-034).
-    A failed member's tokens are its reply's, when it came back without text, and none otherwise."""
-    stats = member.answer.generation.stats if member.answer is not None and member.answer.generation else None
-    if stats is not None:
-        spent = (stats.prompt_tokens, stats.completion_tokens)
+    Its tokens are its reply's and its reply check's. A failed member's are its reply's, when it came
+    back without text, and none otherwise."""
+    tokens = member.answer.tokens if member.answer is not None else None
+    if tokens is not None:
+        spent: tuple[int | None, int | None] = tokens
     else:
         failure = member.failure
         spent = (failure.prompt_tokens, failure.completion_tokens) if failure is not None else (None, None)

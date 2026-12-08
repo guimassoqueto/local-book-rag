@@ -31,7 +31,7 @@ from app.generation.question_answering import NOTHING_RETRIEVED, QuestionAnsweri
 from app.retrieval.base import Passage, RetrievalFilters
 from app.retrieval.pipeline import RetrievalResult
 from app.utils.logging import INFERENCE_LOGGER, configure_logging
-from tests.fakes import FakeCloud, FakeLLM, make_chunk
+from tests.fakes import FakeCloud, FakeLLM, make_chunk, spending
 
 QUESTION = "What is opportunity cost?"
 FOUND = ("Opportunity cost is what you give up.", "Every choice has a cost.")
@@ -584,6 +584,41 @@ def test_a_members_reply_is_checked_by_its_own_model(settings):
     assert answer.members[0].outcome is MemberOutcome.ABSTAINED
     assert len(a.calls) == 2 and "You read replies" in a.calls[1][0][0].content
     assert len(synthesizer.calls) == 1
+
+
+def test_each_event_logs_its_reply_checks_tokens_with_its_replys(settings, logs):
+    # .specify/bugs/reply-check-tokens: a member's and the synthesizer's checks are billed too.
+    a = spending(cloud("fc-a", ["Alpha [1].", "YES"], check_abstentions=True), (100, 20), (30, 2))
+    b = spending(cloud("fc-b", ["Beta [1]."]), (200, 40))
+    synthesizer = spending(cloud("fc-c", ["Both [1].", "YES"], check_abstentions=True), (300, 60), (50, 5))
+    service, _ = ensemble(settings, [a, b], synthesizer)
+
+    answer = service.answer(QUESTION, RetrievalFilters())
+
+    entries = logs()
+    members = {
+        entry["model"]: (entry["prompt_tokens"], entry["completion_tokens"])
+        for entry in entries
+        if entry["message"] == "ensemble member finished"
+    }
+    [request] = [entry for entry in entries if entry["message"] == "question answered by ensemble"]
+    assert (len(a.calls), len(b.calls), len(synthesizer.calls)) == (2, 1, 2)
+    assert members == {"fc-a": (130, 22), "fc-b": (200, 40)}
+    assert (request["prompt_tokens"], request["completion_tokens"]) == (350, 65)
+    assert answer.final.tokens == (350, 65) and answer.final.check.text == "YES"
+    assert answer.members[0].answer.check.text == "YES" and answer.members[1].answer.check is None
+
+
+def test_the_local_model_alone_logs_its_reply_checks_tokens(settings, logs):
+    a = cloud("fc-a", fail=failure(FailureReason.RATE_LIMITED, "fc-a"))
+    b = cloud("fc-b", fail=failure(FailureReason.OUTAGE, "fc-b"))
+    alone = spending(local(["The passages say someone did it.", "YES"], check_abstentions=True), (100, 20), (30, 2))
+    service, _ = ensemble(settings, [a, b], cloud("fc-c"), local_llm=alone)
+
+    service.answer(QUESTION, RetrievalFilters())
+
+    [event] = [entry for entry in logs() if entry["message"] == "question answered"]
+    assert (event["model"], event["prompt_tokens"], event["completion_tokens"]) == (LOCAL, 130, 22)
 
 
 def test_a_member_that_fails_after_its_text_ends_failed(settings):

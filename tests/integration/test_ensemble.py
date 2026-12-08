@@ -210,7 +210,7 @@ def test_two_models_of_one_provider_answer_at_the_same_time_through_its_client(
                 try:
                     next(stream)
                 except StopIteration as stop:
-                    _, reply = stop.value
+                    _, reply, _ = stop.value
                     return started, perf_counter(), reply
 
         return run
