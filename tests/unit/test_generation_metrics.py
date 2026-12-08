@@ -1,3 +1,4 @@
+import asyncio
 import re
 from pathlib import Path
 from types import SimpleNamespace
@@ -82,6 +83,106 @@ def test_a_metric_that_fails_or_finds_nothing_to_score_gives_no_value():
     assert scores.faithfulness is None
     assert scores.answer_correctness is None
     assert scores.answer_relevance == 1.0
+
+
+# One event loop for the judge's life (.specify/bugs/relevance-event-loop)
+
+
+class PooledConnection:
+    """As openai's client keeps one: it belongs to the event loop that opened it, fails in any
+    other, and the failure drops it, so the next call opens a new one."""
+
+    def __init__(self):
+        self.loop = None
+
+    def use(self):
+        loop = asyncio.get_running_loop()
+        if self.loop not in (None, loop):
+            self.loop = None
+            raise RuntimeError("Event loop is closed")
+        self.loop = loop
+
+
+class EmbeddingMetric(FakeMetric):
+    """A metric that embeds through the judge's one client, as correctness and relevance do."""
+
+    def __init__(self, value, connection):
+        super().__init__(value)
+        self.connection = connection
+
+    async def ascore(self, **inputs):
+        self.connection.use()
+        return await super().ascore(**inputs)
+
+
+def test_the_metrics_that_share_the_embeddings_client_score_answer_after_answer():
+    connection = PooledConnection()
+    judge = judge_with(
+        faithfulness=FakeMetric(0.5),
+        correctness=EmbeddingMetric(0.25, connection),
+        relevance=EmbeddingMetric(1.0, connection),
+    )
+
+    try:
+        scores = [judge.score("Question?", "An answer.", ["A passage."], "A reference.") for _ in range(3)]
+    finally:
+        judge.close()
+
+    assert [(s.faithfulness, s.answer_correctness, s.answer_relevance) for s in scores] == [(0.5, 0.25, 1.0)] * 3
+
+
+def test_closing_the_judge_closes_its_client_in_the_metrics_loop_then_the_loop():
+    loops = []
+
+    class LoopRecording(FakeMetric):
+        async def ascore(self, **inputs):
+            loops.append(asyncio.get_running_loop())
+            return await super().ascore(**inputs)
+
+    class Client:
+        async def close(self):
+            loops.append(asyncio.get_running_loop())
+
+    judge = judge_with(faithfulness=LoopRecording(0.5), correctness=LoopRecording(0.5), relevance=LoopRecording(0.5))
+    judge._client = Client()  # built with the metrics, which judge_with replaces
+
+    judge.score("Question?", "An answer.", ["A passage."], "A reference.")
+    judge.close()
+
+    assert len(loops) == 4
+    assert all(loop is loops[0] for loop in loops)
+    assert loops[0].is_closed()
+
+
+def test_a_judge_that_never_scored_closes_without_building_anything():
+    judge = RagasJudge(
+        FakeLLM(["{}"]), PARAMETERS, JudgeConfig(model="m", embedding_model="e", max_tokens=100), "", 1.0
+    )
+
+    judge.close()
+
+    assert "_runner" not in judge.__dict__ and "_metrics" not in judge.__dict__
+
+
+def test_the_lines_logged_inside_a_metric_carry_the_running_operations_fields():
+    from app.utils.logging import _operation_fields, tagged
+
+    seen = []
+
+    class FieldRecording(FakeMetric):
+        async def ascore(self, **inputs):
+            seen.append(_operation_fields.get())
+            return await super().ascore(**inputs)
+
+    judge = judge_with(faithfulness=FieldRecording(0.5), correctness=FakeMetric(0.5), relevance=FakeMetric(0.5))
+    try:
+        for question in ("q1", "q2"):
+            with tagged(question=question):
+                judge.score("Question?", "An answer.", ["A passage."], "A reference.")
+    finally:
+        judge.close()
+
+    assert seen == [{"question": "q1"}, {"question": "q2"}]
 
 
 # The key stays with OpenAI's provider (specs/009-openai-provider, FR-020, SC-008)
