@@ -1113,6 +1113,32 @@ doesn't start at all.
 cleanup has to finish the job, while one before the swap has to undo it, and the revision in the
 catalog is what tells them apart.
 
+**Saving a summary is a change to the library** (`.specify/bugs/summaries-journal`). A saved
+summary is library data: removing, replacing or resetting a book deletes it, and `reindex-all
+--regenerate-summaries` writes it again. Yet `summarize --save` wrote its two files itself, with no
+lock and no journal entry. A book removed or replaced while its summary was being made got the
+summary of the text that went away back, and after `reset-everything`, which hands the book IDs out
+again, one book's summary could be filed under another. A process stopped between the two files
+left a summary without its record, and every later `--regenerate-summaries` failed on it after its
+new index had gone live. So each save is journaled on its own, its files written in full beside
+their places and moved in, the record first: recovery finishes a save whose text is the only file
+still waiting, and otherwise deletes what waits, leaving the summary saved before it as it was.
+
+**`summarize --save` holds the library while the summary is made, not only while it's written.**
+That is about 104 s with gpt-oss, and longer for an ensemble, during which additions, replacements
+and removals are refused. Taking the lock only for the write would have left the library free, but
+a save refused at the end loses minutes of work, and a cloud model's billed tokens, and every
+summary would have had to carry the checksum of the text it was made from to be checked against.
+Holding it throughout refuses a busy library before any model is called, as `--regenerate-summaries`
+already held it for all of its summaries. Questions, and summaries that aren't saved, take no lock.
+
+**Regeneration runs after the rebuild's journal entry closes**, under the same lock, each summary in
+an entry of its own. The rebuild is live at the switch, and recovery calls no model, so an entry kept
+open until the summaries were done would leave recovery nothing it could finish. A regeneration cut
+short leaves every summary whole, the old or the new, as one that failed does, and the next
+`--regenerate-summaries` writes them again. A summary whose record can't be read is reported among
+the failed, instead of ending the command after the switch.
+
 **What an operation counts follows how long its stages take** (specs/004-library-progress). Timed on
 the four benchmark books: chunks are embedded at 0.2 to 0.3 s a batch of 16, so they are counted.
 A Markdown book's text is extracted in a tenth of a second or less, so extraction shows no count: a

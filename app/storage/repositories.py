@@ -138,12 +138,31 @@ class SummaryDocuments:
         self._root = root
 
     def save(self, book_id: str, name: str, text: str, metadata: dict[str, Any]) -> Path:
+        """Write a summary and its record so that a save cut short can be finished or undone (repair).
+
+        Both are written in full beside their places, then moved in, the record first: a text still
+        waiting with its record gone means the moves had begun (.specify/bugs/summaries-journal).
+        """
         directory = self._root / book_id
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / f"{name}.md"
-        path.write_text(text, encoding="utf-8")
-        (directory / f"{name}.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=1), encoding="utf-8")
+        record = path.with_suffix(".json")
+        _partial(record).write_text(json.dumps(metadata, ensure_ascii=False, indent=1), encoding="utf-8")
+        _partial(path).write_text(text, encoding="utf-8")
+        _partial(record).replace(record)
+        _partial(path).replace(path)
         return path
+
+    def repair(self, book_id: str, name: str) -> None:
+        """Finish a save that was moving its files in, or undo one that wasn't, leaving the summary
+        saved before it, if any, as it was."""
+        path = self._root / book_id / f"{name}.md"
+        text, record = _partial(path), _partial(path.with_suffix(".json"))
+        if text.exists() and not record.exists():
+            text.replace(path)  # its record is in, and both were written in full before either moved
+            return
+        text.unlink(missing_ok=True)
+        record.unlink(missing_ok=True)
 
     def saved(self) -> list[tuple[str, Path]]:
         """List every saved summary, as (book ID, path of its Markdown file)."""
@@ -158,6 +177,11 @@ class SummaryDocuments:
 
     def delete_all(self) -> None:
         _empty_directory(self._root)
+
+
+def _partial(path: Path) -> Path:
+    """Where a file is written in full before it is moved into place. No listing takes it for the file."""
+    return path.with_name(f"{path.name}.partial")
 
 
 def _empty_directory(root: Path) -> None:

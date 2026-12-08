@@ -252,10 +252,17 @@ class LibraryService:
     def _regenerate_summaries(self, progress: Progress) -> tuple[int, list[str], list[str], bool]:
         """Write saved summaries again with the local model, in the language they were saved in.
 
-        The rebuild is live by now, so a summary that fails is reported, not raised, and a
-        summary whose chapter no longer exists is left alone. So is one that a cloud model wrote,
-        whether or not its provider is configured now: no cloud model is called (FR-023). So is an
-        ensemble's synthesis, whichever model the synthesizer was (specs/013-llm-ensemble, FR-029).
+        The rebuild is live by now, so a summary that fails is reported, not raised, as is one whose
+        record can't be read, and a summary whose chapter no longer exists is left alone. So is one
+        that a cloud model wrote, whether or not its provider is configured now: no cloud model is
+        called (FR-023). So is an ensemble's synthesis, whichever model the synthesizer was
+        (specs/013-llm-ensemble, FR-029).
+
+        This runs after the rebuild's journal entry has closed, still under the library lock. Each
+        save is journaled on its own (summary_service.JournaledSummaries), so one cut short is
+        finished or undone, and every summary stays whole, the old or the new. Nothing else is left
+        to finish: recovery doesn't call a model, and the next --regenerate-summaries writes them again
+        (.specify/bugs/summaries-journal).
 
         Returns:
             How many were written, a description of each that failed, and of each kept, and whether
@@ -268,18 +275,21 @@ class LibraryService:
         with progress.stage("summaries") as stage:
             remaining = []
             for book_id, path in self._data.summaries.saved():
-                metadata = self._data.summaries.metadata(path)
+                try:
+                    metadata = self._data.summaries.metadata(path)
+                except (OSError, ValueError) as exc:  # a record lost or cut short before saves were journaled
+                    failed.append(f"{book_id}, {path.stem}: its record can't be read ({exc})")
+                    continue
                 if self._summarizer.kept(metadata):
                     kept.append(f"{book_id}, {path.stem} ({self._kept_origin(metadata)})")
                     synthesized = synthesized or _synthesized(metadata)
                     continue
                 number, summary_type = _parse_summary_name(path)
                 if number in {chapter for chapter, _ in self._catalog.chapters(book_id)}:
-                    remaining.append((book_id, path, number, summary_type))
+                    remaining.append((book_id, path, number, summary_type, metadata.get("language")))
             stage.count(len(remaining))
-            for book_id, path, number, summary_type in remaining:
+            for book_id, path, number, summary_type, language in remaining:
                 stage.item(book_id, f"{book_id}, chapter {number}")
-                language = self._data.summaries.metadata(path).get("language")
                 try:
                     summary = self._summarizer.summarize(
                         book_id, number, summary_type, language, on_progress=_noting(stage, book_id, number)

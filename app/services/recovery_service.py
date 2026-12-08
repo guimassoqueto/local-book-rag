@@ -20,6 +20,7 @@ REMOVE_BOOK = "remove_book"
 REINDEX_ALL = "reindex_all"
 RESET_INDEX = "reset_index"
 RESET_EVERYTHING = "reset_everything"
+SAVE_SUMMARY = "save_summary"
 
 INTERRUPTED = "Interrupted: the application stopped while indexing this book. Upload it again to retry."
 
@@ -93,6 +94,8 @@ class LibraryGuard:
                 self._data.clear(keep_originals=True)
             case "reset_everything":
                 self._data.clear(keep_originals=False)
+            case "save_summary":
+                self._data.summaries.repair(operation.book_id, operation.details["name"])
 
     def _repair_add(self, book_id: str) -> None:
         data = self._data

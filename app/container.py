@@ -34,6 +34,7 @@ from app.services.library_service import LibraryService
 from app.services.recovery_service import LibraryGuard
 from app.services.reset_service import ResetService
 from app.services.retrieval_service import RetrievalService
+from app.services.summary_service import JournaledSummaries, SummaryService
 from app.storage.catalog import BookCatalog
 from app.storage.chroma import ChromaServer
 from app.storage.repositories import OriginalDocuments, ProcessedDocuments, SummaryDocuments
@@ -73,6 +74,9 @@ class Container:
     panels: PanelChoices = field(default_factory=PanelChoices.off)
     ensemble_answers: EnsembleAnswering | None = None
     ensemble_summaries: EnsembleSummarizer | None = None
+    # summarize --save, under the library lock (.specify/bugs/summaries-journal). A container built by
+    # hand, as a test builds one, has none unless it saves.
+    saved_summaries: SummaryService | None = None
 
 
 def build_container(console_logs: bool = False) -> Container:
@@ -144,7 +148,10 @@ def assemble(
         )
     # After the warnings, which say why a provider's models aren't offered to the ensemble either.
     panels = create_panel_choices(models, read_ensemble_settings(environ or {}))
-    summarizer = ChapterSummarizer(settings, models, catalog, processed, data.summaries, retrieval)
+    summarizer = ChapterSummarizer(
+        settings, models, catalog, processed, JournaledSummaries(catalog, data.summaries), retrieval
+    )
+    ensemble_summaries = EnsembleSummarizer(settings, summarizer, panels)
     questions = QuestionAnsweringService(settings, retrieval, models)
     return Container(
         settings=settings,
@@ -161,7 +168,8 @@ def assemble(
         models=models,
         panels=panels,
         ensemble_answers=EnsembleAnswering(settings, questions, panels),
-        ensemble_summaries=EnsembleSummarizer(settings, summarizer, panels),
+        ensemble_summaries=ensemble_summaries,
+        saved_summaries=SummaryService(guard, summarizer, ensemble_summaries),
     )
 
 

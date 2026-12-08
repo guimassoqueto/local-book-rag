@@ -17,7 +17,7 @@ from pydantic import SecretStr
 from app import main
 from app.config.settings import EnsembleSettings, EnvironmentSettings, ProviderCredentials
 from app.container import Container
-from app.errors import AllModelsFailedError, ModelFailedError, ServiceUnavailableError
+from app.errors import AllModelsFailedError, LibraryBusyError, ModelFailedError, ServiceUnavailableError
 from app.generation.anthropic_provider import AnthropicCloud
 from app.generation.base import FINISHED_BY_LENGTH, FailureReason
 from app.generation.choices import ModelChoices
@@ -29,6 +29,7 @@ from app.generation.prompts import NO_EVIDENCE_MARKER
 from app.generation.question_answering import QuestionAnsweringService
 from app.generation.summarization import ChapterSummarizer
 from app.services.health_service import CheckResult, HealthService
+from app.services.summary_service import SummaryService
 from tests.fakes import (
     FakeAnthropicClient,
     FakeCloud,
@@ -43,7 +44,7 @@ from tests.fakes import (
     openai_model,
     openai_status_error,
 )
-from tests.library import Library, other_text, upload
+from tests.library import Library, other_text, trace_journal, upload
 
 
 @pytest.fixture
@@ -66,6 +67,7 @@ def container(library):
         questions=None,
         summaries=library.summarizer,
         models=ModelChoices.local_only(library.llm),
+        saved_summaries=library.saved_summaries,
     )
 
 
@@ -350,9 +352,10 @@ LAST_LINE = re.compile(r"^direct: \d+/\d+ chunks in \d+ steps, \d+ cited, \d+ st
 
 def summarizing(container, library, models):
     summarizer = ChapterSummarizer(
-        library.settings, models, library.catalog, library.processed, library.summary_documents, library.retrieval
+        library.settings, models, library.catalog, library.processed, library.summary_store, library.retrieval
     )
-    return dataclasses.replace(container, summaries=summarizer, models=models)
+    saving = SummaryService(library.guard, summarizer)
+    return dataclasses.replace(container, summaries=summarizer, models=models, saved_summaries=saving)
 
 
 def summarize(container, capsys, book_id, model=None, fallbacks=()):
@@ -926,8 +929,9 @@ def ensemble_container(container, library, scripted=None, enabled=True, local=No
     questions = QuestionAnsweringService(library.settings, library.retrieval, models)
     answering = EnsembleAnswering(library.settings, questions, panels, lambda: Random(0))
     summaries = ChapterSummarizer(
-        library.settings, models, library.catalog, library.processed, library.summary_documents, library.retrieval
+        library.settings, models, library.catalog, library.processed, library.summary_store, library.retrieval
     )
+    ensemble_summaries = EnsembleSummarizer(library.settings, summaries, panels, lambda: Random(0))
     replaced = dataclasses.replace(
         container,
         questions=questions,
@@ -935,7 +939,8 @@ def ensemble_container(container, library, scripted=None, enabled=True, local=No
         panels=panels,
         ensemble_answers=answering,
         summaries=summaries,
-        ensemble_summaries=EnsembleSummarizer(library.settings, summaries, panels, lambda: Random(0)),
+        ensemble_summaries=ensemble_summaries,
+        saved_summaries=SummaryService(library.guard, summaries, ensemble_summaries),
     )
     return replaced, llms
 
@@ -1252,6 +1257,42 @@ def test_when_the_synthesizer_fails_summarize_prints_the_members_saves_nothing_a
     out = capsys.readouterr().out
     assert "Alpha says" in out and "Beta says" in out
     assert not list((library.root / "summaries").rglob("*.json"))
+
+
+# summarize --save changes the library, under its lock and in its journal (.specify/bugs/summaries-journal)
+
+
+def test_summarize_save_saves_through_the_library_and_says_where(container, library, capsys, tmp_path):
+    book = library.add(tmp_path)
+    journal = trace_journal(library)
+
+    out, err = run(main._summarize, container, capsys, **(SUMMARIZED | {"book": book.book_id, "save": True}))
+
+    assert err[-1] == f"Saved to {library.root}/summaries/{book.book_id}/chapter_01_brief.md"
+    assert [entry[:2] for entry in journal] == [("begin", "save_summary"), ("end",)]
+    assert (library.root / "summaries" / book.book_id / "chapter_01_brief.md").read_text() == out.rstrip("\n")
+
+
+def test_summarize_save_is_refused_before_any_model_is_called_while_the_library_changes(
+    container, library, capsys, tmp_path
+):
+    book = library.add(tmp_path)
+    calls = len(library.llm.calls)
+
+    with Library(library.settings, library.root).guard.exclusive(), pytest.raises(LibraryBusyError):
+        run(main._summarize, container, capsys, **(SUMMARIZED | {"book": book.book_id, "save": True}))
+
+    assert len(library.llm.calls) == calls
+    assert not list((library.root / "summaries").rglob("*.md"))
+
+
+def test_summarize_without_save_takes_no_lock(container, library, capsys, tmp_path):
+    book = library.add(tmp_path)
+
+    with Library(library.settings, library.root).guard.exclusive():
+        out, err = run(main._summarize, container, capsys, **(SUMMARIZED | {"book": book.book_id}))
+
+    assert out.strip() and not any(line.startswith("Saved to") for line in err)
 
 
 def test_summarize_says_a_failed_member_as_it_fails_and_in_the_report(container, library, capsys, tmp_path):

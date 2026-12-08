@@ -253,6 +253,9 @@ How changes stay safe:
 - Each change is journaled in the catalog while it runs. After a crash, the next start or the
   next change reads the journal, and either finishes the change or undoes it, depending on
   whether the swap had happened.
+- Saving a summary is a change too, and so is each summary that `reindex-all
+  --regenerate-summaries` writes again. Its two files are written in full beside their places,
+  then moved in, so a crash leaves the summary saved before it or the new one, never half of each.
 - A lock file lets one change happen at a time across the interface and the commands.
   Searches don't wait for it. The operating system releases it when a process dies.
 - Each original has a `source.json` next to it, because `reset-index` clears the catalog: it
@@ -424,7 +427,11 @@ docker compose exec app book-rag summarize book_001 4 --ensemble --save
 
 The types (`brief`, `standard`, `comprehensive`, `analytical`) and their lengths are in
 `config/generation.yaml`. A saved summary goes to `data/summaries/<book_id>/`, with a JSON
-file saying how it was made. A summary is in the book's language unless `--language` names another,
+file saying how it was made. Saving one changes the library, so `--save` holds the library from
+before the model starts until both files are in: meanwhile no book can be added, replaced or
+removed, and with another change already running, the command is refused before any model is
+called. Questions and summaries that aren't saved go on as usual. A save cut short is finished or
+undone at the next start. A summary is in the book's language unless `--language` names another,
 and its section headings are given to the model already in that language: asked to translate
 them, `qwen3.5` kept the English ones.
 

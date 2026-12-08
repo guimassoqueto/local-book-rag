@@ -4,6 +4,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 from app.container import Container, build_container
 from app.errors import AllModelsFailedError, BookRagError
@@ -428,21 +429,22 @@ def _summarize(container: Container, arguments: argparse.Namespace) -> None:
     fallbacks = choice.fallbacks
     if notice := model_notice(models.describe(choice.model, fallbacks), "chapter"):
         print(notice, file=sys.stderr, flush=True)
-    summary = summaries.summarize(
-        arguments.book,
-        arguments.chapter,
-        arguments.type,
-        arguments.language,
-        on_progress=lambda message: print(message, file=sys.stderr),
-        model=choice.model,
-        fallbacks=fallbacks,
-    )
+    request = (arguments.book, arguments.chapter, arguments.type, arguments.language)
+    options: dict[str, Any] = {
+        "on_progress": lambda message: print(message, file=sys.stderr),
+        "model": choice.model,
+        "fallbacks": fallbacks,
+    }
+    if arguments.save:  # a change to the library: the service holds it while the summary is made
+        summary, saved = container.saved_summaries.summarize_and_save(*request, **options)  # type: ignore[union-attr]
+    else:
+        summary, saved = summaries.summarize(*request, **options), None
     print(summary.text)
     for attempt in summary.attempts:
         print(summary_attempt_line(attempt, models, separators=False), file=sys.stderr)
     print(_summary_line(summary, models), file=sys.stderr)
-    if arguments.save:
-        print(f"Saved to {summaries.save(summary)}", file=sys.stderr)
+    if saved:
+        print(f"Saved to {saved}", file=sys.stderr)
 
 
 def _summarize_ensemble(container: Container, arguments: argparse.Namespace, choice: EnsembleChoice) -> None:
@@ -452,15 +454,16 @@ def _summarize_ensemble(container: Container, arguments: argparse.Namespace, cho
     models, panels = container.models, container.panels
     # Before anything is sent, what goes where (FR-009). choose() refused a panel that breaks a rule.
     print(panels.notice(panels.describe(choice.members, choice.synthesizer), "chapter"), file=sys.stderr, flush=True)
-    summary = container.ensemble_summaries.summarize(  # type: ignore[union-attr]
-        arguments.book,
-        arguments.chapter,
-        arguments.type,
-        arguments.language,
-        on_progress=lambda message: print(message, file=sys.stderr),
-        members=choice.members,
-        synthesizer=choice.synthesizer,
-    )
+    request = (arguments.book, arguments.chapter, arguments.type, arguments.language)
+    options: dict[str, Any] = {
+        "on_progress": lambda message: print(message, file=sys.stderr),
+        "members": choice.members,
+        "synthesizer": choice.synthesizer,
+    }
+    if arguments.save:  # a change to the library: the service holds it while the summary is made
+        summary, saved = container.saved_summaries.summarize_ensemble_and_save(*request, **options)  # type: ignore[union-attr]
+    else:
+        summary, saved = container.ensemble_summaries.summarize(*request, **options), None  # type: ignore[union-attr]
     final = summary.final
     if final is not None:
         print(final.text)
@@ -485,8 +488,8 @@ def _summarize_ensemble(container: Container, arguments: argparse.Namespace, cho
         # Whether the chapter's text went with what the synthesizer was sent (FR-009, FR-021).
         message = " ".join(part for part in (f"{line}; no final summary was written.", sent_to(summary)) if part)
         sys.exit(f"{message} Nothing was saved." if arguments.save else message)
-    if arguments.save:
-        print(f"Saved to {container.ensemble_summaries.save(summary)}", file=sys.stderr)  # type: ignore[union-attr]
+    if saved:
+        print(f"Saved to {saved}", file=sys.stderr)
 
 
 def _ensemble_summary_line(summary: EnsembleSummary, models: ModelChoices) -> str:
