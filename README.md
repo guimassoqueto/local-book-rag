@@ -958,6 +958,7 @@ app/
   interface/       # the Gradio tabs, as thin as they can be
   evaluation/      # the dataset, the metrics and the experiment runner
 config/            # everything that can change without touching code
+scripts/           # the app's commands, run from the host: pull the models, reindex or reset the library
 docs/              # what was decided and why, and what the benchmarks found
 tests/unit/        # no services needed: real files, real SQLite, embedded ChromaDB, fake models
 tests/integration/ # against the running stack and the real models
