@@ -2,6 +2,8 @@ import json
 import re
 from dataclasses import replace
 
+import pytest
+
 from app.errors import ServiceUnavailableError
 from app.evaluation.summary_metrics import SummaryJudge, citation_traceability
 from app.evaluation.verdicts import attempt_parameters
@@ -53,10 +55,12 @@ def test_traceability_is_the_share_of_sourced_statements():
     assert citation_traceability(summary(0, 0)) == 0.0
 
 
-def test_the_judge_reads_only_what_the_model_wrote():
+@pytest.mark.parametrize("heading", ["References", "Referências", "Quellen"])
+def test_the_judge_reads_only_what_the_model_wrote(heading):
+    # The heading is in the summary's language (.specify/bugs/english-only-strings).
     quoted = "A passage of the book, quoted in the references."
     llm = FakeLLM(respond=lambda messages, parameters: replies(messages[-1].content))
-    cited = replace(summary(), text=f"The summary text [1].\n\n## References\n\n- [1] “{quoted}”")
+    cited = replace(summary(), text=f"The summary text [1].\n\n## {heading}\n\n- [1] “{quoted}”")
 
     SummaryJudge(llm, PARAMETERS).score(cited, ["first"], ["A passage."])
 

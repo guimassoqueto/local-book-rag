@@ -28,6 +28,7 @@ from app.generation.prompts import (
     question_answering_messages,
 )
 from app.ingestion.chunker import Chunk
+from app.ingestion.language import known_language, question_language
 from app.retrieval.base import Passage, RetrievalFilters
 from app.retrieval.pipeline import RetrievalResult
 from app.services.retrieval_service import RetrievalService
@@ -35,7 +36,36 @@ from app.utils.logging import get_logger, log_event, new_execution_id
 
 logger = get_logger("generation.questions")
 
-NOTHING_RETRIEVED = "The selected sources hold no passage that could answer this question."
+# The answer when no passage could be given to a model, which then isn't asked: the application writes
+# it, in the language the model would have been told to answer in (.specify/bugs/english-only-strings).
+_NOTHING_RETRIEVED = {
+    "English": "The selected sources hold no passage that could answer this question.",
+    "Portuguese": "As fontes selecionadas não têm nenhum trecho que possa responder a esta pergunta.",
+    "Spanish": "Las fuentes seleccionadas no contienen ningún pasaje que pueda responder a esta pregunta.",
+    "French": "Les sources sélectionnées ne contiennent aucun passage qui puisse répondre à cette question.",
+    "German": "Die ausgewählten Quellen enthalten keine Textstelle, die diese Frage beantworten könnte.",
+    "Italian": "Le fonti selezionate non contengono alcun passaggio che possa rispondere a questa domanda.",
+}
+NOTHING_RETRIEVED = _NOTHING_RETRIEVED["English"]
+
+
+def answer_language(question: str, language: str | None) -> str | None:
+    """The language a model is told to answer in, when the application has texts in it: the one
+    chosen, or the question's, as question_answering_messages() tells it. None for any other.
+
+    Args:
+        question: what was asked.
+        language: the language to answer in, a name in any case or a code such as `pt`. None means
+            the question's.
+    """
+    return known_language(language or question_language(question))
+
+
+def nothing_retrieved(question: str, language: str | None) -> str:
+    """The answer when no passage could be given to a model, in the language it would have answered
+    in; English when the application has no sentence in that one."""
+    return _NOTHING_RETRIEVED.get(answer_language(question, language) or "English", NOTHING_RETRIEVED)
+
 
 # gpt-oss can write the marker's hyphen as a non-breaking one (U+2011), or as another dash, and
 # gemma4 translated the marker itself, as [NO-EVIDÊNCIA]. Both read as the marker.
@@ -301,7 +331,7 @@ class QuestionAnsweringService:
         for position, llm in enumerate(sequence, start=1):
             passages = self.fit_passages(llm, result.passages, frame)
             if not passages:
-                yield self._nothing_retrieved(question, result, llm, attempts, started)
+                yield self._nothing_retrieved(question, language, result, llm, attempts, started)
                 return
             chunks = [passage.chunk for passage in passages]
             messages = question_answering_messages(question, chunks, language)
@@ -396,11 +426,17 @@ class QuestionAnsweringService:
         return generation, reply
 
     def _nothing_retrieved(
-        self, question: str, result: RetrievalResult, llm: LLMProvider, attempts: Sequence[Attempt], started: float
+        self,
+        question: str,
+        language: str | None,
+        result: RetrievalResult,
+        llm: LLMProvider,
+        attempts: Sequence[Attempt],
+        started: float,
     ) -> Answer:
         return Answer(
             question=question,
-            text=NOTHING_RETRIEVED,
+            text=nothing_retrieved(question, language),
             citations=(),
             invented_citations=(),
             insufficient_evidence=True,

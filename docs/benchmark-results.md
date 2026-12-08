@@ -779,7 +779,6 @@ would cost.
   "D. Fernanda", with a citation of a chapter that doesn't say so.
 - **Six chapters** are too few for the summary rubric to separate models, and coverage favors
   longer summaries.
-- **A summary's "References" heading is always in English.**
 - **The embedding comparison also compares chunk sizes**, since each model's tokenizer counts the
   500 tokens: see Retrieval.
 - **A publisher's pages without a heading are indexed as the book's.** Ingestion leaves out only
@@ -818,6 +817,9 @@ application as well as in the benchmarks. `docs/decisions.md` has the detail of 
 - **Portuguese summaries in English.** The summary prompts gave the book's language as its code,
   and told "Write in pt", gpt-oss and qwen3.5 summarized both Portuguese chapters in English.
   qwen3.5 also kept the English headings it was asked to translate.
+- **References in English.** Every summary of *Quincas Borba* in the ensemble's runs, Portuguese
+  throughout, ended under "References", which the application appends. The heading is now in
+  the summary's language (`.specify/bugs/english-only-strings`).
 - **Key points the judge couldn't use.** Those first written for *Quincas Borba* packed several
   details into each event, and the coverage judge gave a close summary the same 0.2 as a wrong
   one. Rewritten one event per point, they separate the two, 0.6 against 0.3.

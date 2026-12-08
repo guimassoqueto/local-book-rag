@@ -18,7 +18,7 @@ from app.errors import (
 from app.generation.base import FINISHED_BY_LENGTH, Attempt, FailureReason
 from app.generation.choices import ModelChoices
 from app.generation.factory import CloudSetup, create_cloud_providers
-from app.generation.summarization import ChapterSummarizer, SummaryRun, _Run, uncited
+from app.generation.summarization import ChapterSummarizer, SummaryRun, _Run, uncited, without_references
 from app.storage.catalog import Book, BookCatalog, BookStatus
 from app.storage.repositories import SummaryDocuments
 from app.utils.logging import INFERENCE_LOGGER, configure_logging
@@ -477,6 +477,62 @@ def test_references_work_without_a_section(settings, catalog, tmp_path):
     summary = summarizer(settings, FakeLLM([FINAL]), catalog, chunks, tmp_path).summarize("book_001", 4, "standard")
 
     assert "- [1] “passage0" in summary.text.split("## References")[1]
+
+
+# The references' heading in the summary's language (.specify/bugs/english-only-strings)
+
+
+@pytest.mark.parametrize(
+    ("book_language", "language", "heading"),
+    [
+        ("pt", None, "Referências"),
+        ("en", "Spanish", "Referencias"),
+        ("en", "french", "Références"),
+        ("en", "de", "Quellen"),
+        ("pt", "Italian", "Riferimenti"),
+        ("pt", "English", "References"),
+        ("en", "Japanese", "References"),  # a language the application has no heading in
+    ],
+)
+def test_the_references_heading_is_in_the_summary_language(
+    settings, catalog, tmp_path, book_language, language, heading
+):
+    catalog.update("book_001", language=book_language)
+
+    summary = summarizer(settings, FakeLLM([FINAL]), catalog, chapter(2, words=100), tmp_path).summarize(
+        "book_001", 4, "standard", language=language
+    )
+
+    assert f"\n\n## {heading}\n\n- [1] Section: “passage0" in summary.text
+    assert summary.text.count("\n## ") == FINAL.count("## ")  # the model's sections, and the one heading
+
+
+@pytest.mark.parametrize("book_language", ["en", "pt", "es", "fr", "de", "it"])
+def test_a_summary_without_its_references_is_what_the_model_wrote_in_every_language(
+    settings, catalog, tmp_path, book_language
+):
+    catalog.update("book_001", language=book_language)
+
+    summary = summarizer(settings, FakeLLM([FINAL]), catalog, chapter(2, words=100), tmp_path).summarize(
+        "book_001", 4, "standard"
+    )
+
+    assert summary.citations
+    assert uncited(summary.text) == FINAL.strip()
+    assert without_references(summary.text) == summary.text[: summary.text.rindex("\n\n## ")]
+
+
+def test_an_english_heading_saved_before_the_headings_followed_the_language_still_comes_off():
+    saved = "## Visão geral do capítulo\n\nUm resumo. [1]\n\n## References\n\n- [1] “Um trecho…”\n"
+
+    assert without_references(saved) == "## Visão geral do capítulo\n\nUm resumo. [1]"
+
+
+def test_a_heading_the_model_wrote_itself_stays():
+    # Only the block the application appends comes off: a final heading over reference lines.
+    text = "## Referências\n\nO capítulo cita Machado de Assis.\n\n## Quellen\n\nText ohne Verweise."
+
+    assert without_references(text) == text
 
 
 def test_the_language_can_be_chosen(settings, catalog, tmp_path):

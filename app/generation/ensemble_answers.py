@@ -40,16 +40,16 @@ from app.generation.ensemble import (
 )
 from app.generation.prompts import PanelAnswer, answer_letter, question_answering_messages, synthesis_messages
 from app.generation.question_answering import (
-    NOTHING_RETRIEVED,
     Answer,
     AnswerFile,
     QuestionAnsweringService,
     Reply,
     abstention_checked,
+    answer_language,
+    nothing_retrieved,
     read_reply,
 )
 from app.ingestion.chunker import Chunk
-from app.ingestion.language import language_name, question_language
 from app.retrieval.base import Passage, RetrievalFilters
 from app.retrieval.pipeline import RetrievalResult
 from app.utils.logging import get_logger, log_event, new_execution_id
@@ -68,7 +68,6 @@ _ALL_ABSTAINED = {
     "Italian": "Nessun membro del panel ha trovato la risposta nei passaggi.",
 }
 ALL_ABSTAINED = _ALL_ABSTAINED["English"]
-_ALL_ABSTAINED_BY_NAME = {name.casefold(): sentence for name, sentence in _ALL_ABSTAINED.items()}
 TOO_LONG = "the answers don't fit its context"
 
 
@@ -81,10 +80,9 @@ def all_abstained(question: str, language: str | None) -> str:
         question: what was asked.
         language: the language to answer in. None means the question's.
     """
-    named = (language or question_language(question) or "").strip()
     # A name as `ask --language` takes it, whatever its case, or a code such as `pt`: the members were
     # told to write in it as given (FR-012).
-    return _ALL_ABSTAINED_BY_NAME.get((language_name(named) or named).casefold(), ALL_ABSTAINED)
+    return _ALL_ABSTAINED.get(answer_language(question, language) or "English", ALL_ABSTAINED)
 
 
 @dataclass(frozen=True)
@@ -344,7 +342,8 @@ class EnsembleAnswering:
 
         passages = self._fit(panel, question, result.passages, language)
         if not passages:
-            final = self._fixed(question, NOTHING_RETRIEVED, result, passages, panel.synthesizer, started)
+            text = nothing_retrieved(question, language)
+            final = self._fixed(question, text, result, passages, panel.synthesizer, started)
             outcome = EnsembleOutcome.NOTHING_RETRIEVED
             answer = self._ended(question, result, passages, panel, (), (), outcome, started, final)
             self._log(execution_id, panel, answer)

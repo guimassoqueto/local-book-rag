@@ -416,6 +416,9 @@ Models differ in more than quality, and none of the code above the provider depe
 - Told to answer "in the language of the question", `gpt-oss` answered some English questions
   in Spanish. The question's language is identified and named in the prompt instead, unless
   the question is too short to tell, and `--language` overrides it.
+- When the search leaves no passage to give a model, no model is asked, and the answer is an
+  abstention the application writes, in the language a model would have answered in: one of the
+  six the Chat tab offers, given by name or code, or else English.
 
 ## Summaries
 
@@ -455,7 +458,8 @@ looked up among the chapter's chunks through the vector index, citing the passag
 resembles. It costs milliseconds per statement, and works the same for every model.
 Statements close to no passage stay uncited and are counted, as the first place to look
 for something the model added. The references give each passage's section and quote its
-opening words, because that is how to find it: books have no pages.
+opening words, because that is how to find it: books have no pages. They go under a heading in
+the summary's language, as its sections are, or in English for a language outside the six.
 
 A saved summary's JSON file also records its model's provider, the models that failed before it,
 and, for a cloud model, the tokens it read and generated. `reindex-all --regenerate-summaries`

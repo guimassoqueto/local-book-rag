@@ -259,6 +259,22 @@ summarized both Portuguese chapters of the benchmark in English. Named, the lang
 `qwen3.5` still copied the English headings it was asked to translate, even with the language
 named, so the headings are listed already translated, for the six languages the interface offers.
 
+**What the application writes in a reply is in the reply's language too**
+(`.specify/bugs/english-only-strings`). Two texts stood in for the model in English whatever the
+language: the answer when the search leaves no passage to give a model, which isn't asked, and the
+heading the references go under after a summary, which the application appends. Every *Quincas
+Borba* summary of the ensemble's benchmark runs, Portuguese throughout, ended under "References".
+Each now has a version for each of the six languages, picked as the model's is: the language
+chosen, given by name in any case or by code, or else the question's, or the book's for a
+summary. A language outside the six gets the English one, and a test fails when a language is
+added to the configuration without its texts. The references come off a summary, for the judge,
+the benchmark's rows and the ensemble's synthesizer, under any of the six headings, English
+included, since saved summaries keep the one they were written with. Only the final block of
+reference lines comes off: in the 456 answers and summaries stored from the benchmark runs, no
+model wrote a references heading of its own, and one it did write would stay. The application's
+words about a reply, such as a downloaded file's title and note or the commands' report lines,
+stay in English, as the interface does.
+
 **The Summarization tab downloads a summary, and the browser makes the file**
 (`specs/011-summary-download`). The tab's button saved a summary into `data/summaries/`, which
 lives in the app container: `make up` recreates it after any change to the code or to `config/`,

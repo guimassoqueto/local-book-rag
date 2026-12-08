@@ -228,6 +228,25 @@ def test_when_no_passage_fits_no_model_is_asked_and_the_answer_names_the_synthes
     assert answer.final.text == NOTHING_RETRIEVED
     assert (answer.final.model, answer.final.provider) == ("fc-c", "fakecloud")
     assert answer.members == () and answer.order == ()
+
+
+@pytest.mark.parametrize(
+    ("question", "language"),
+    [("Por que Rubião enlouquece no fim do romance?", None), (QUESTION, "pt")],
+    ids=["asked in Portuguese", "Portuguese chosen"],
+)
+def test_when_nothing_is_retrieved_the_answer_is_in_the_language_the_members_would_have_answered_in(
+    settings, question, language
+):
+    # .specify/bugs/english-only-strings: as the abstention of every member is (FR-012).
+    a, b, synthesizer = cloud("fc-a"), cloud("fc-b"), cloud("fc-c")
+    service, _ = ensemble(settings, [a, b], synthesizer, found=())
+
+    answer = events_of(service, question, language=language)[-1]
+
+    assert answer.outcome is EnsembleOutcome.NOTHING_RETRIEVED
+    assert answer.final.text == "As fontes selecionadas não têm nenhum trecho que possa responder a esta pergunta."
+    assert all(llm.calls == [] for llm in (a, b, synthesizer))
     assert a.calls == b.calls == synthesizer.calls == []
 
 
