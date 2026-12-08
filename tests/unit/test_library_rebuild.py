@@ -746,6 +746,7 @@ def test_a_cloud_summary_is_kept_as_it_was_and_the_others_are_written_again_loca
 
     assert report.summaries_regenerated == 2
     assert report.summaries_kept == (f"{book.book_id}, chapter_01_brief (claude-sonnet-5-5, Anthropic)",)
+    assert not report.summaries_synthesized
     assert all(path.read_bytes() == content for path, content in kept.items())
     assert len(library.llm.calls) > calls
     for summary_type in ("standard", "analytical"):
@@ -808,3 +809,87 @@ def test_a_gemini_summary_is_kept_as_it_was_with_no_request_to_google(settings, 
     assert report.summaries_kept == (f"{book.book_id}, chapter_01_brief (gemini-a-001, Google)",)
     assert all(path.read_bytes() == content for path, content in kept.items())
     assert gemini_client.calls == 0
+
+
+# Summaries written by the ensemble (specs/013-llm-ensemble, contracts/records.md, FR-029, SC-006)
+
+
+def save_by_ensemble(library, book, summary_type, outcome, synthesizer=("fake-llm", "ollama")):
+    """A saved summary, as the ensemble would have saved it: synthesized by `synthesizer` from
+    claude-a's and gpt-a's, or written by the local model alone after both failed."""
+    path = save_as(library, book, summary_type, "ollama")
+    metadata = json.loads(path.read_text(encoding="utf-8"))
+    model, provider = synthesizer
+    if outcome == "synthesized":
+        metadata.update(model=model, provider=provider, strategy="synthesis")
+        members = [
+            {"letter": "B", "model": "claude-a", "provider": "anthropic", "outcome": "answered", "steps": 1},
+            {"letter": "A", "model": "gpt-a", "provider": "openai", "outcome": "answered", "steps": 1},
+        ]
+    else:
+        failure = {"letter": None, "outcome": "failed", "reason": "rate limited", "detail": "", "step": 1}
+        members = [
+            failure | {"model": "claude-a", "provider": "anthropic"},
+            failure | {"model": "gpt-a", "provider": "openai"},
+        ]
+    metadata["ensemble"] = {
+        "outcome": outcome,
+        "synthesizer": {"model": model, "provider": provider, "read_chapter": outcome == "synthesized"},
+        "members": members,
+    }
+    path.write_text(json.dumps(metadata), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize(
+    ("synthesizer", "label"),
+    [(("fake-llm", "ollama"), "local"), (("gemini-a", "gemini"), "Google")],
+    ids=["local", "cloud"],
+)
+def test_a_synthesized_summary_is_kept_as_it_was_whichever_model_the_synthesizer_was(
+    library, tmp_path, synthesizer, label
+):
+    book = library.add(tmp_path)
+    synthesized = save_by_ensemble(library, book, "brief", "synthesized", synthesizer)
+    kept = {path: path.read_bytes() for path in (synthesized, synthesized.with_suffix(".md"))}
+    calls = len(library.llm.calls)
+
+    report = library.library.reindex_all(regenerate_summaries=True)
+
+    assert report.summaries_kept == (
+        f"{book.book_id}, chapter_01_brief (synthesized by {synthesizer[0]}, {label}, from claude-a and gpt-a)",
+    )
+    # The report says so itself, for the notice to name the ensemble (Principle IV).
+    assert report.summaries_synthesized
+    assert report.summaries_regenerated == 0
+    assert all(path.read_bytes() == content for path, content in kept.items())
+    assert len(library.llm.calls) == calls
+
+
+def test_a_summary_the_local_model_wrote_alone_is_written_again_as_a_local_one(library, tmp_path):
+    book = library.add(tmp_path)
+    path = save_by_ensemble(library, book, "brief", "local alone")
+    calls = len(library.llm.calls)
+
+    report = library.library.reindex_all(regenerate_summaries=True)
+
+    assert (report.summaries_regenerated, report.summaries_kept) == (1, ())
+    metadata = json.loads(path.read_text(encoding="utf-8"))
+    assert metadata["provider"] == "ollama"
+    assert "ensemble" not in metadata
+    assert len(library.llm.calls) > calls
+
+
+def test_regenerating_the_ensembles_summaries_calls_no_cloud_model(settings, tmp_path, monkeypatch):
+    client = FakeAnthropicClient()
+    monkeypatch.setattr(anthropic_provider.anthropic, "Anthropic", client.factory)
+    environ = {"ANTHROPIC_API_KEY": "sk-ant-test", "ANTHROPIC_MODELS": "claude-a"}
+    library = Library(settings, tmp_path / "data", environ=environ)
+    book = library.add(tmp_path)
+    save_by_ensemble(library, book, "brief", "synthesized")
+    save_by_ensemble(library, book, "standard", "local alone")
+
+    report = library.library.reindex_all(regenerate_summaries=True)
+
+    assert (report.summaries_regenerated, len(report.summaries_kept)) == (1, 1)
+    assert client.calls == 0

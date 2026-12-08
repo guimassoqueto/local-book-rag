@@ -4,8 +4,9 @@ import inspect
 import threading
 import time
 from collections.abc import Callable, Generator
+from dataclasses import dataclass
 from functools import wraps
-from typing import Any
+from typing import Any, Literal, Protocol
 
 import gradio as gr
 
@@ -92,3 +93,99 @@ def follow[T, R](
         yield render(progress.snapshot())
         raise outcome["error"]
     return outcome["result"]
+
+
+# The browser makes the file, from the name and text the service built. Gradio's download button
+# serves a file from its cache, which the app sweeps of copies older than 50 minutes, so a summary
+# read for an hour would download nothing. Made in the page, the file can't expire, and the click
+# reaches no server (specs/011-summary-download, research.md R1 and R2).
+DOWNLOAD_JS = """
+(name, text) => {
+    const url = URL.createObjectURL(new Blob([text], {type: "text/markdown;charset=utf-8"}));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = name;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+"""
+
+
+class DownloadableFile(Protocol):
+    name: str
+    text: str
+
+
+@dataclass(frozen=True)
+class Download:
+    """A button that downloads a file, and the file: its name and text sit in two hidden boxes, which
+    the JavaScript function reads from the page, where a gr.State never goes."""
+
+    name: gr.Textbox
+    text: gr.Textbox
+    button: gr.Button
+
+    @property
+    def components(self) -> list[Any]:
+        return [self.name, self.text, self.button]
+
+    def offer(self, file: DownloadableFile | None) -> tuple[Any, ...]:
+        """The updates that offer a file, or withdraw the last one when there is none."""
+        if file is None:
+            return "", "", gr.Button(interactive=False)
+        return file.name, file.text, gr.Button(interactive=True)
+
+
+def build_download(label: str, size: Literal["sm", "md", "lg"] = "lg") -> Download:
+    """A download button, disabled until a handler offers it a file."""
+    button = gr.Button(label, interactive=False, size=size)
+    download = Download(gr.Textbox(visible=False), gr.Textbox(visible=False), button)
+    button.click(None, inputs=[download.name, download.text], js=DOWNLOAD_JS, api_visibility="private")
+    return download
+
+
+@dataclass(frozen=True)
+class MemberView:
+    """A panel member's place under the final answer or summary: an accordion titled with its model,
+    closed until the reader opens it, holding its answer or summary and its download
+    (specs/013-llm-ensemble, contracts/interface.md). A Markdown component's label doesn't show in
+    Gradio 6, so the model is named in the accordion's title."""
+
+    accordion: gr.Accordion
+    box: gr.Markdown
+    download: Download
+
+    @property
+    def components(self) -> list[Any]:
+        return [self.accordion, self.box, *self.download.components]
+
+    def show(self, title: str, text: str, file: DownloadableFile | None = None, close: bool = False) -> tuple[Any, ...]:
+        """The updates that show it, titled, with its text and its file, if it has one. `close`
+        closes it, for a new request; otherwise it stays as the reader left it."""
+        accordion = gr.Accordion(label=title, visible=True, open=False) if close else gr.Accordion(label=title)
+        return accordion, text, *self.download.offer(file)
+
+    def write(self, text: str) -> tuple[Any, ...]:
+        """The updates that change only its text, as its member writes."""
+        return gr.skip(), text, gr.skip(), gr.skip(), gr.skip()
+
+    def hide(self) -> tuple[Any, ...]:
+        return gr.Accordion(visible=False), "", *self.download.offer(None)
+
+    @staticmethod
+    def skip() -> tuple[Any, ...]:
+        return (gr.skip(),) * 5
+
+
+def build_member_views(count: int, kind: str) -> list[MemberView]:
+    """A place for each model a panel may have, hidden until a request to the ensemble shows its
+    members'. `kind` is what they write: `answer` or `summary`."""
+    views = []
+    for _ in range(count):
+        with gr.Accordion(open=False, visible=False) as accordion:
+            box = gr.Markdown()
+            download = build_download(f"Download this {kind}", size="sm")
+        views.append(MemberView(accordion, box, download))
+    return views

@@ -17,6 +17,8 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.errors import ConfigurationError
+
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
 
@@ -339,3 +341,46 @@ def read_provider_credentials(name: str, environ: Mapping[str, str]) -> Provider
         if model and model not in models:
             models.append(model)
     return ProviderCredentials(name, SecretStr(key) if key else None, tuple(models))
+
+
+@dataclass(frozen=True)
+class EnsembleSettings:
+    """The ensemble's three settings, read from the environment apart from everything else, as a
+    provider's are (specs/013-llm-ensemble, research.md R1).
+
+    Neither Settings nor EnvironmentSettings holds them, so a benchmark's result and its
+    configuration's hash stay as they are.
+
+    Attributes:
+        enabled: whether the ensemble is offered beside the single models.
+        members: the default panel, in the order given. A name given twice is kept, for the startup
+            check to refuse it.
+        synthesizer: the default synthesizer, None when unset or empty. Several names are kept,
+            joined by commas, for the startup check to refuse them with the models offered.
+    """
+
+    enabled: bool = False
+    members: tuple[str, ...] = ()
+    synthesizer: str | None = None
+
+
+def read_ensemble_settings(environ: Mapping[str, str]) -> EnsembleSettings:
+    """Read `ENSEMBLE_ENABLED`, then, only when it is true, `ENSEMBLE_MEMBERS` and `ENSEMBLE_SYNTHESIZER`.
+
+    The flag is `true` or `false`, in any case, and unset or empty is `false`. The members are a
+    comma-separated list: each name is stripped and empty entries are dropped, and the synthesizer's
+    setting is read the same way. Whether the names are offered, and whether the synthesizer's names
+    one model, is checked against the models, by `create_panel_choices()`.
+
+    Raises:
+        ConfigurationError: the flag is something else.
+    """
+    flag = (environ.get("ENSEMBLE_ENABLED") or "").strip()
+    if flag.casefold() in ("", "false"):
+        return EnsembleSettings()
+    if flag.casefold() != "true":
+        raise ConfigurationError(f"ENSEMBLE_ENABLED is '{flag}': it takes true or false.")
+    members = (entry.strip() for entry in (environ.get("ENSEMBLE_MEMBERS") or "").split(","))
+    synthesizers = (entry.strip() for entry in (environ.get("ENSEMBLE_SYNTHESIZER") or "").split(","))
+    synthesizer = ",".join(name for name in synthesizers if name)
+    return EnsembleSettings(True, tuple(member for member in members if member), synthesizer or None)

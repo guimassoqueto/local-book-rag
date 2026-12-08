@@ -9,8 +9,21 @@ from app.container import Container, build_container
 from app.errors import AllModelsFailedError, BookRagError
 from app.generation.base import AttemptFailed, TextDelta
 from app.generation.choices import ModelChoices
+from app.generation.ensemble import EnsembleChoice, EnsembleOutcome, SingleChoice
+from app.generation.ensemble_answers import EnsembleAnswer, FinalStarted, MemberAnswer, MemberDone
+from app.generation.ensemble_summaries import EnsembleSummary
 from app.generation.question_answering import Answer
-from app.interface.formatting import model_notice, progress_text, summary_attempt_line
+from app.generation.summarization import ChapterSummary
+from app.interface.formatting import (
+    answer_attempt_line,
+    final_started_line,
+    kept_summaries_origin,
+    member_end_line,
+    model_notice,
+    progress_text,
+    sent_to,
+    summary_attempt_line,
+)
 from app.retrieval.base import RetrievalFilters
 from app.services.reset_service import CONFIRM_RESET_EVERYTHING, CONFIRM_RESET_INDEX
 from app.utils.huggingface import local_snapshot
@@ -18,6 +31,8 @@ from app.utils.progress import Progress
 from app.utils.tokenization import create_token_counter
 
 _FALLBACK_HELP = "a cloud model to ask if the one before it fails; repeat, in order. The local model answers last"
+# argparse only parses the ensemble's options: the service decides what they ask for (FR-038).
+_MEMBER_HELP = "a model of the ensemble's panel, in place of ENSEMBLE_MEMBERS; repeat for each"
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -92,6 +107,11 @@ def _build_parser() -> argparse.ArgumentParser:
     ask.add_argument("--language", help="the language to answer in, such as Portuguese")
     ask.add_argument("--model", help="the model to answer with: the local one unless a cloud model is named")
     ask.add_argument("--fallback", action="append", default=[], help=_FALLBACK_HELP)
+    ask.add_argument(
+        "--ensemble", action="store_true", help="answer with the ensemble: a panel of models, then a synthesizer"
+    )
+    ask.add_argument("--member", action="append", help=_MEMBER_HELP)
+    ask.add_argument("--synthesizer", help="the model that writes the final answer, in place of ENSEMBLE_SYNTHESIZER")
     ask.set_defaults(handler=_ask)
 
     summarize = commands.add_parser("summarize", help="summarize a chapter")
@@ -102,6 +122,13 @@ def _build_parser() -> argparse.ArgumentParser:
     summarize.add_argument("--save", action="store_true", help="keep the summary in data/summaries")
     summarize.add_argument("--model", help="the model to write with: the local one unless a cloud model is named")
     summarize.add_argument("--fallback", action="append", default=[], help=_FALLBACK_HELP)
+    summarize.add_argument(
+        "--ensemble", action="store_true", help="summarize with the ensemble: a panel of models, then a synthesizer"
+    )
+    summarize.add_argument("--member", action="append", help=_MEMBER_HELP)
+    summarize.add_argument(
+        "--synthesizer", help="the model that writes the final summary, in place of ENSEMBLE_SYNTHESIZER"
+    )
     summarize.set_defaults(handler=_summarize)
 
     validate = commands.add_parser("validate-benchmark", help="check the benchmark's questions against its books")
@@ -205,7 +232,7 @@ def _reindex_all(container: Container, arguments: argparse.Namespace) -> None:
     for failure in report.summaries_failed:
         print(f"  summary not written: {failure}")
     if report.summaries_kept:
-        print(f"  kept as they were, written by a cloud model: {'; '.join(report.summaries_kept)}")
+        print(f"  kept as they were, {kept_summaries_origin(report)}: {'; '.join(report.summaries_kept)}")
         print("  their references may name sections that the rebuild changed: summarize a chapter again to refresh it")
 
 
@@ -226,10 +253,26 @@ def _list_books(container: Container, _: argparse.Namespace) -> None:
         print(f"{book.book_id}  {book.status:<10} {book.format:<8} {book.chunk_count:>5} chunks  {book.title}")
 
 
+def _choice(container: Container, arguments: argparse.Namespace) -> SingleChoice | EnsembleChoice:
+    """What a request asks for, which the service decides from every option given (FR-038). A
+    namespace without the ensemble's options, as the commands built before it, asks for one model."""
+    return container.panels.choose(
+        getattr(arguments, "ensemble", False),
+        arguments.model,
+        arguments.fallback,
+        getattr(arguments, "member", None),
+        getattr(arguments, "synthesizer", None),
+    )
+
+
 def _ask(container: Container, arguments: argparse.Namespace) -> None:
     filters = RetrievalFilters(book_ids=tuple(arguments.book), chapter_numbers=tuple(arguments.chapter))
     models = container.models
-    model, fallbacks = arguments.model, tuple(arguments.fallback)
+    choice = _choice(container, arguments)
+    if isinstance(choice, EnsembleChoice):
+        _ask_ensemble(container, arguments, filters, choice)
+        return
+    model, fallbacks = choice.model, choice.fallbacks
     # Before anything is sent, what goes where (FR-008). A refused name stops here, as an error.
     if notice := model_notice(models.describe(model, fallbacks), "question"):
         print(notice, file=sys.stderr, flush=True)
@@ -257,6 +300,105 @@ def _ask(container: Container, arguments: argparse.Namespace) -> None:
         raise
 
 
+def _ask_ensemble(
+    container: Container, arguments: argparse.Namespace, filters: RetrievalFilters, choice: EnsembleChoice
+) -> None:
+    """Ask the ensemble: each member's end and who writes the final answer on standard error, the
+    final answer streamed on standard output, then each member's answer whole (specs/013-llm-ensemble,
+    contracts/interface.md)."""
+    models, panels = container.models, container.panels
+    # Before anything is sent, what goes where (FR-009). choose() refused a panel that breaks a rule.
+    print(panels.notice(panels.describe(choice.members, choice.synthesizer), "question"), file=sys.stderr, flush=True)
+    printed = False
+    answer: EnsembleAnswer | None = None
+    stream = container.ensemble_answers.stream  # type: ignore[union-attr]
+    try:
+        for event in stream(arguments.question, filters, arguments.language, choice.members, choice.synthesizer):
+            if isinstance(event, MemberDone):
+                print(member_end_line(event.member, models), file=sys.stderr, flush=True)
+            elif isinstance(event, FinalStarted):
+                line = final_started_line(event.model, models.label_of(event.provider), event.synthesis)
+                print(line, file=sys.stderr, flush=True)
+            elif isinstance(event, TextDelta):
+                print(event.text, end="", flush=True)
+                printed = True
+            elif isinstance(event, EnsembleAnswer):
+                answer = event
+    except AllModelsFailedError:
+        if printed:  # the local model's text, which no answer follows
+            print("\nThe text above is discarded: no model could answer.", file=sys.stderr, flush=True)
+        raise
+    assert answer is not None  # stream() always ends with an EnsembleAnswer
+    if answer.final is not None:
+        if answer.outcome is EnsembleOutcome.ALL_ABSTAINED:
+            print(answer.final.text, end="")
+        _print_ensemble_sources(answer, models)
+    elif printed:
+        print("\nThe text above is discarded: no final answer was written.", file=sys.stderr, flush=True)
+    for member in answer.members:
+        _print_member(member, answer.letter_of(member.index), models)
+    if failure := answer.synthesizer_failure:
+        # With the tokens its reply spent when it came back without text, as a summary's synthesizer's line.
+        line = answer_attempt_line(failure, models, separators=False).removesuffix(".")
+        sys.exit(f"{line}; no final answer was written.")
+
+
+def _print_ensemble_sources(answer: EnsembleAnswer, models: ModelChoices) -> None:
+    """The final answer's sources, then its closing line, which names who wrote it."""
+    final = answer.final
+    assert final is not None
+    print("\n\nSources:")
+    for citation in final.citations:
+        print(f"  [{citation.number}] {citation.reference}")
+    if final.invented_citations:
+        print(f"  The model cited sources that don't exist: {list(final.invented_citations)}")
+    if answer.outcome is EnsembleOutcome.ALL_ABSTAINED:
+        print("  No member of the panel found an answer in the sources.")
+    elif final.insufficient_evidence:
+        print("  The model found no answer in the sources.")
+    stats = final.generation.stats if final.generation else None
+    if answer.outcome is EnsembleOutcome.SYNTHESIZED and stats and stats.finish_reason == "length":
+        # As the Chat tab's status warns (FR-014).
+        print("  The final answer stopped at its token limit: raise max_tokens in config/generation.yaml.")
+    if answer.outcome is EnsembleOutcome.SYNTHESIZED:
+        answers = f"{len(answer.order)} answer{'s' if len(answer.order) != 1 else ''}"
+        print(f"Synthesized by {answer.synthesizer} ({models.label_of(answer.synthesizer_provider)}) from {answers}")
+    elif answer.outcome is EnsembleOutcome.LOCAL_ALONE:
+        print(f"Answered by {final.model} ({models.label_of(final.provider)}), alone, after every member failed")
+    timing = f"{answer.total_seconds:.1f}s in total"
+    if stats:
+        speed = f"{stats.prompt_tokens} + {stats.completion_tokens} tokens at {stats.tokens_per_second:.0f} tokens/s"
+        timing = f"{timing}, {speed}"
+    print(timing)
+
+
+def _print_member(member: MemberAnswer, letter: str | None, models: ModelChoices) -> None:
+    """A member's answer, whole, under its model and its letter in the synthesis, or why it failed."""
+    label = models.label_of(member.provider)
+    if member.answer is None or member.failure is not None:
+        failure = member.failure
+        reason = failure.reason.describe(failure.detail) if failure else "it gave no answer"
+        if failure is not None and failure.prompt_tokens is not None:
+            # Its reply came back without text: the tokens it spent, as an answer's line gives them.
+            reason += f", {failure.prompt_tokens} + {failure.completion_tokens or 0} tokens"
+        print(f"\n--- {member.model} ({label}): failed after {member.seconds:.1f} s: {reason} ---")
+        return
+    answer = member.answer
+    print(f"\n--- {member.model} ({label}){f', answer {letter}' if letter else ''} ---")
+    print(answer.text)
+    print("\nSources:")
+    for citation in answer.citations:
+        print(f"  [{citation.number}] {citation.reference}")
+    if answer.invented_citations:
+        print(f"  The model cited sources that don't exist: {list(answer.invented_citations)}")
+    if answer.insufficient_evidence:
+        print("  The model found no answer in the sources.")
+    stats = answer.generation.stats if answer.generation else None
+    if stats and stats.finish_reason == "length":
+        print("  It stopped at its token limit.")
+    print(f"{member.seconds:.1f}s, {stats.prompt_tokens} + {stats.completion_tokens} tokens" if stats else "")
+
+
 def _print_sources(answer: Answer, models: ModelChoices) -> None:
     print("\n\nSources:")
     for citation in answer.citations:
@@ -278,9 +420,13 @@ def _print_sources(answer: Answer, models: ModelChoices) -> None:
 def _summarize(container: Container, arguments: argparse.Namespace) -> None:
     summaries = container.summaries
     models = container.models
+    choice = _choice(container, arguments)
+    if isinstance(choice, EnsembleChoice):
+        _summarize_ensemble(container, arguments, choice)
+        return
     # Before anything is sent, what goes where (FR-008). A refused name stops here, as an error.
-    fallbacks = tuple(arguments.fallback)
-    if notice := model_notice(models.describe(arguments.model, fallbacks), "chapter"):
+    fallbacks = choice.fallbacks
+    if notice := model_notice(models.describe(choice.model, fallbacks), "chapter"):
         print(notice, file=sys.stderr, flush=True)
     summary = summaries.summarize(
         arguments.book,
@@ -288,12 +434,82 @@ def _summarize(container: Container, arguments: argparse.Namespace) -> None:
         arguments.type,
         arguments.language,
         on_progress=lambda message: print(message, file=sys.stderr),
-        model=arguments.model,
+        model=choice.model,
         fallbacks=fallbacks,
     )
     print(summary.text)
     for attempt in summary.attempts:
         print(summary_attempt_line(attempt, models, separators=False), file=sys.stderr)
+    print(_summary_line(summary, models), file=sys.stderr)
+    if arguments.save:
+        print(f"Saved to {summaries.save(summary)}", file=sys.stderr)
+
+
+def _summarize_ensemble(container: Container, arguments: argparse.Namespace, choice: EnsembleChoice) -> None:
+    """Summarize with the ensemble: the progress, each line prefixed with its model, and the report on
+    standard error; the final summary, then each member's, on standard output (specs/013-llm-ensemble,
+    contracts/interface.md)."""
+    models, panels = container.models, container.panels
+    # Before anything is sent, what goes where (FR-009). choose() refused a panel that breaks a rule.
+    print(panels.notice(panels.describe(choice.members, choice.synthesizer), "chapter"), file=sys.stderr, flush=True)
+    summary = container.ensemble_summaries.summarize(  # type: ignore[union-attr]
+        arguments.book,
+        arguments.chapter,
+        arguments.type,
+        arguments.language,
+        on_progress=lambda message: print(message, file=sys.stderr),
+        members=choice.members,
+        synthesizer=choice.synthesizer,
+    )
+    final = summary.final
+    if final is not None:
+        print(final.text)
+    for member in summary.members:
+        label = models.label_of(member.provider)
+        if member.summary is None:
+            reason = member.failure.reason.describe(member.failure.detail) if member.failure else "it gave no summary"
+            print(f"\n--- {member.model} ({label}): failed: {reason} ---")
+            continue
+        letter = summary.letter_of(member.index)
+        print(f"\n--- {member.model} ({label}){f', summary {letter}' if letter else ''} ---")
+        print(member.summary.text)
+        # Its steps, its time and, for a cloud model, its tokens, as a single model's report gives them (FR-021).
+        print(_summary_line(member.summary, models))
+    if final is not None:
+        print(_ensemble_summary_line(summary, models), file=sys.stderr)
+    for member in summary.members:
+        if member.failure is not None:
+            print(summary_attempt_line(member.failure, models, separators=False), file=sys.stderr)
+    if failure := summary.synthesizer_failure:
+        line = summary_attempt_line(failure, models, separators=False).removesuffix(".")
+        # Whether the chapter's text went with what the synthesizer was sent (FR-009, FR-021).
+        message = " ".join(part for part in (f"{line}; no final summary was written.", sent_to(summary)) if part)
+        sys.exit(f"{message} Nothing was saved." if arguments.save else message)
+    if arguments.save:
+        print(f"Saved to {container.ensemble_summaries.save(summary)}", file=sys.stderr)  # type: ignore[union-attr]
+
+
+def _ensemble_summary_line(summary: EnsembleSummary, models: ModelChoices) -> str:
+    """The report line of an ensemble's summary: the synthesis's, or the local model's as today."""
+    final = summary.final
+    assert final is not None
+    if summary.outcome is not EnsembleOutcome.SYNTHESIZED:
+        return _summary_line(final, models)
+    chapter = "with" if summary.read_chapter else "without"
+    count = len(summary.order)
+    line = (
+        f"\nsynthesis: {final.steps} steps, {len(final.citations)} cited, "
+        f"{final.statements_without_source} statements without a source, "
+        f"{summary.total_seconds:.1f}s, {final.model} ({models.label_of(final.provider)}), from {count} "
+        f"summar{'y' if count == 1 else 'ies'} {chapter} the chapter's text"
+    )
+    if models.is_cloud_provider(final.provider):
+        line += f", {final.prompt_tokens} tokens read and {final.completion_tokens} generated"
+    return line
+
+
+def _summary_line(summary: ChapterSummary, models: ModelChoices) -> str:
+    """A summary's report line: how it was made, and, for a cloud model or after a failure, by whom."""
     last = (
         f"\n{summary.strategy}: {summary.chunks_covered}/{summary.chunks_total} chunks in {summary.steps} steps, "
         f"{len(summary.citations)} cited, {summary.statements_without_source} statements without a source, "
@@ -304,9 +520,7 @@ def _summarize(container: Container, arguments: argparse.Namespace) -> None:
         last += f", {summary.model} ({models.label_of(summary.provider)})"
     if cloud:
         last += f", {summary.prompt_tokens} tokens read and {summary.completion_tokens} generated"
-    print(last, file=sys.stderr)
-    if arguments.save:
-        print(f"Saved to {summaries.save(summary)}", file=sys.stderr)
+    return last
 
 
 def _validate_benchmark(container: Container, _: argparse.Namespace) -> None:

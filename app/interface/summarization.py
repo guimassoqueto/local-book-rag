@@ -1,32 +1,26 @@
 """The Summarization tab: comprehensive summaries of whole chapters."""
 
+from collections.abc import Iterator
 from dataclasses import dataclass
+from itertools import chain
+from typing import Any
 
 import gradio as gr
 
 from app.container import Container
-from app.interface.common import reports_errors
-from app.interface.formatting import chapter_choices, summary_report
-from app.interface.model_choice import build_model_choice
+from app.generation.ensemble import EnsembleChoice
+from app.generation.ensemble_summaries import EnsembleSummary
+from app.interface.common import build_download, build_member_views, reports_errors
+from app.interface.formatting import (
+    chapter_choices,
+    ensemble_summary_report,
+    member_summary_box,
+    member_summary_title,
+    summary_report,
+)
+from app.interface.model_choice import ENSEMBLE_CHOICE, build_model_choice, tab_panel
 
 SAME_AS_BOOK = "Same as the book"
-
-# The browser makes the file, from the name and text the service built. Gradio's download button
-# serves a file from its cache, which the app sweeps of copies older than 50 minutes, so a summary
-# read for an hour would download nothing. Made in the page, the file can't expire, and the click
-# reaches no server (specs/011-summary-download, research.md R1 and R2).
-_DOWNLOAD = """
-(name, text) => {
-    const url = URL.createObjectURL(new Blob([text], {type: "text/markdown;charset=utf-8"}));
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = name;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-"""
 
 
 @dataclass(frozen=True)
@@ -46,16 +40,16 @@ def build_summarization_tab(container: Container) -> SummarizationTab:
             default = "standard" if "standard" in types else None
             summary_type = gr.Radio(label="Summary type", choices=types, value=default)
             language = gr.Dropdown(label="Write in", choices=languages, value=SAME_AS_BOOK)
-        choice = build_model_choice(container.models, "chapter")
+        choice = build_model_choice(container.models, "chapter", container.panels)
         generate = gr.Button("Generate the summary", variant="primary")
 
         report = gr.Markdown()
         summary_text = gr.Markdown(container=True, min_height=120)
-        download = gr.Button("Download the summary", interactive=False)
-        # The file of the summary shown, for the download: a JavaScript function reads its inputs from
-        # the page, where a gr.State never goes.
-        file_name = gr.Textbox(visible=False)
-        file_text = gr.Textbox(visible=False)
+        download = build_download("Download the summary")
+        # A closed accordion for each model offered, which a request fills in its panel's order, each
+        # with its member's report line, its whole summary and its download (specs/013-llm-ensemble,
+        # contracts/interface.md). Built only with the ensemble on.
+        views = build_member_views(len(container.panels.offered()), "summary") if container.panels.enabled else []
 
     @reports_errors
     def on_book_change(book_id: str | None) -> gr.Dropdown:
@@ -89,12 +83,78 @@ def build_summarization_tab(container: Container) -> SummarizationTab:
         report_text = summary_report(summary, container.models)
         return report_text, summary.text, file.name, file.text, gr.Button(interactive=True)
 
+    @reports_errors
+    def on_generate_with_ensemble(
+        book_id: str | None,
+        number: int | None,
+        chosen_type: str,
+        target: str,
+        model: str | None = None,
+        fallbacks: list[str] | None = None,
+        members: list[str] | None = None,
+        synthesizer: str | None = None,
+        progress: gr.Progress = gr.Progress(),  # noqa: B008
+    ) -> Iterator[tuple[Any, ...]]:
+        if not book_id or number is None:
+            raise gr.Error("Choose a book and a chapter first.")
+        picked = model == ENSEMBLE_CHOICE
+        panel, writer = tab_panel(members, synthesizer) if picked else (None, None)
+        choice = container.panels.choose(picked, None if picked else model, fallbacks or (), panel, writer)
+        language = None if target == SAME_AS_BOOK else target
+        if not isinstance(choice, EnsembleChoice):
+            single = on_generate(book_id, number, chosen_type, target, choice.model, list(choice.fallbacks), progress)
+            yield (*single, *chain.from_iterable(view.hide() for view in views))
+            return
+
+        def say(message: str) -> None:
+            progress(0, desc=message)
+
+        stream = container.ensemble_summaries.stream(  # type: ignore[union-attr]
+            book_id, number, chosen_type, language, say, choice.members, choice.synthesizer
+        )
+        summary: EnsembleSummary | None = None
+        for event in stream:
+            if isinstance(event, EnsembleSummary):
+                summary = event
+            else:
+                say(event)
+                # Gradio stops a generator whose page closed at its next yield, and a plain handler
+                # never: so a request no one waits for asks no synthesizer (Edge Cases; FR-011).
+                yield unchanged
+        assert summary is not None  # stream() always ends with one
+        shown = [
+            view.show(
+                member_summary_title(member, container.models),
+                member_summary_box(member, container.models),
+                container.ensemble_summaries.member_file(member),
+                close=True,
+            )
+            for member, view in zip(summary.members, views, strict=False)
+        ]
+        hidden = [view.hide() for view in views[len(shown) :]]
+        written = ensemble_summary_report(summary, container.models), *_final_view(container, summary)
+        yield (*written, *chain.from_iterable([*shown, *hidden]))
+
     book.change(on_book_change, inputs=book, outputs=chapter, api_visibility="private")
-    generate.click(
-        on_generate,
-        inputs=[book, chapter, summary_type, language, choice.model, choice.fallbacks],
-        outputs=[report, summary_text, file_name, file_text, download],
-        api_name="summarize",
-    )
-    download.click(None, inputs=[file_name, file_text], js=_DOWNLOAD, api_visibility="private")
+    inputs = [book, chapter, summary_type, language, choice.model, choice.fallbacks]
+    outputs = [report, summary_text, *download.components]
+    # What the ensemble's handler yields while it waits: no output changes.
+    unchanged = (gr.skip(),) * (len(outputs) + sum(len(view.components) for view in views))
+    if not container.panels.enabled:
+        generate.click(on_generate, inputs=inputs, outputs=outputs, api_name="summarize")
+    else:
+        generate.click(
+            on_generate_with_ensemble,
+            inputs=[*inputs, choice.members, choice.synthesizer],
+            outputs=[*outputs, *(component for view in views for component in view.components)],
+            api_name="summarize",
+        )
     return SummarizationTab(book)
+
+
+def _final_view(container: Container, summary: EnsembleSummary) -> tuple[str, str, str, gr.Button]:
+    """The final summary, and its file for the download, offered only when there is one (FR-025)."""
+    if summary.final is None:
+        return "", "", "", gr.Button(interactive=False)
+    file = container.ensemble_summaries.summary_file(summary)
+    return summary.final.text, file.name, file.text, gr.Button(interactive=True)

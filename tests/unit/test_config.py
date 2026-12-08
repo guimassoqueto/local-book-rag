@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from app.config.loader import load_settings
-from app.config.settings import EnvironmentSettings, read_provider_credentials
+from app.config.settings import EnsembleSettings, EnvironmentSettings, read_ensemble_settings, read_provider_credentials
 from app.errors import ConfigurationError
 
 
@@ -361,3 +361,64 @@ def test_the_shipped_configuration_holds_geminis_profile(settings):
     assert profile.reasoning == "low"
     assert profile.reasoning_tokens >= 4000
     assert profile.request_timeout_seconds == 120
+
+
+# The ensemble's settings (specs/013-llm-ensemble, research.md R1)
+
+
+class RecordingEnviron(dict):
+    """An environment that records which settings were read."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.read = []
+
+    def get(self, key, default=None):
+        self.read.append(key)
+        return super().get(key, default)
+
+
+@pytest.mark.parametrize("value", ["true", "TRUE", " True "])
+def test_the_ensemble_flag_turns_it_on_in_any_case(value):
+    environ = {"ENSEMBLE_ENABLED": value, "ENSEMBLE_MEMBERS": "a,b", "ENSEMBLE_SYNTHESIZER": "c"}
+
+    assert read_ensemble_settings(environ) == EnsembleSettings(True, ("a", "b"), "c")
+
+
+@pytest.mark.parametrize(
+    "environ", [{}, {"ENSEMBLE_ENABLED": ""}, {"ENSEMBLE_ENABLED": "false"}, {"ENSEMBLE_ENABLED": " FALSE "}]
+)
+def test_the_ensemble_is_off_unless_its_flag_is_true(environ):
+    assert read_ensemble_settings(environ) == EnsembleSettings()
+
+
+@pytest.mark.parametrize("value", ["yes", "1", "on"])
+def test_a_flag_that_is_neither_true_nor_false_stops_the_app(value):
+    with pytest.raises(ConfigurationError, match=rf"^ENSEMBLE_ENABLED is '{value}': it takes true or false\.$"):
+        read_ensemble_settings({"ENSEMBLE_ENABLED": value})
+
+
+def test_with_the_flag_off_the_panel_and_the_synthesizer_are_never_read():
+    environ = RecordingEnviron({"ENSEMBLE_ENABLED": "false", "ENSEMBLE_MEMBERS": "a", "ENSEMBLE_SYNTHESIZER": "b,c"})
+
+    assert read_ensemble_settings(environ) == EnsembleSettings()
+    assert environ.read == ["ENSEMBLE_ENABLED"]
+
+
+def test_the_members_are_split_stripped_and_kept_in_order_with_their_repeats():
+    environ = {"ENSEMBLE_ENABLED": "true", "ENSEMBLE_MEMBERS": " b , a,, b ,", "ENSEMBLE_SYNTHESIZER": " c "}
+
+    read = read_ensemble_settings(environ)
+
+    assert read.members == ("b", "a", "b")
+    assert read.synthesizer == "c"
+
+
+def test_an_empty_synthesizer_reads_as_none():
+    assert read_ensemble_settings({"ENSEMBLE_ENABLED": "true", "ENSEMBLE_SYNTHESIZER": "  "}).synthesizer is None
+
+
+def test_a_synthesizer_setting_that_names_two_models_is_kept_for_the_startup_check_to_refuse():
+    read = read_ensemble_settings({"ENSEMBLE_ENABLED": "true", "ENSEMBLE_SYNTHESIZER": " a , ,b "})
+
+    assert read.synthesizer == "a,b"

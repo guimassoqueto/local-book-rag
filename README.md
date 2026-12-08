@@ -377,7 +377,11 @@ docker compose exec app book-rag ask "Compare how they treat trade." --book book
 docker compose exec app book-rag ask "What is the harm principle?" --language Portuguese
 docker compose exec app book-rag ask "What is the harm principle?" --model claude-sonnet-5-5
 docker compose exec app book-rag ask "What is the harm principle?" --model gpt-6.2-sol --fallback claude-sonnet-5-5
+docker compose exec app book-rag ask "What is the harm principle?" --ensemble
 ```
+
+With the ensemble on, `--ensemble` sends a question to a panel of models and a synthesizer (see
+Ensembles).
 
 Answers come from the retrieved passages, with numbered citations that resolve to the book,
 chapter and section. When the passages don't hold the answer, the model is told to say so
@@ -415,6 +419,7 @@ Models differ in more than quality, and none of the code above the provider depe
 ```bash
 docker compose exec app book-rag summarize book_001 4 --type comprehensive --save
 docker compose exec app book-rag summarize book_001 4 --model claude-sonnet-5-5 --fallback claude-opus-5-5
+docker compose exec app book-rag summarize book_001 4 --ensemble --save
 ```
 
 The types (`brief`, `standard`, `comprehensive`, `analytical`) and their lengths are in
@@ -448,7 +453,9 @@ opening words, because that is how to find it: books have no pages.
 A saved summary's JSON file also records its model's provider, the models that failed before it,
 and, for a cloud model, the tokens it read and generated. `reindex-all --regenerate-summaries`
 writes the saved summaries again with the local model, except those a cloud model wrote: it leaves
-them as they were, lists them, and calls no cloud model (see Cloud models).
+them as they were, lists them, and calls no cloud model (see Cloud models). It keeps an ensemble's
+synthesis too, whichever model the synthesizer was, and its record names the synthesizer and the
+members (see Ensembles).
 
 The Summarization tab doesn't save into the library: its "Download the summary" saves a Markdown
 file on your machine, such as `02-a-era-das-revolucoes_chapter_06_brief.md`, named after the book,
@@ -624,13 +631,135 @@ digest and no seed, so its results can't be reproduced, and the index, every sea
 comparison rest on those. An experiment or a judge that names a cloud model is refused before the
 run starts.
 
+## Ensembles
+
+A question or a chapter can also go to an ensemble: a panel of two or more models answers it, each
+on its own, and a synthesizer, a model outside the panel, writes the final answer from the
+question, the same passages and the panel's answers. For a chapter, each member writes its whole
+summary, as a single model would, and the synthesizer writes the final one from theirs, with the
+chapter's text when it fits beside them. It is one round: no member sees another's answer, and
+nothing is scored or ranked. Three settings in `.env` offer it:
+
+```dotenv
+ENSEMBLE_ENABLED=true
+ENSEMBLE_MEMBERS=claude-opus-5-5,gpt-6.2-sol
+ENSEMBLE_SYNTHESIZER=gemini-4-neon
+```
+
+**The settings.** The flag only offers the ensemble: the Model choice of the Chat and Summarization
+tabs ends with "Ensemble", and `ask` and `summarize` take `--ensemble`. Each request still picks
+it, and the local model stays the default. `ENSEMBLE_MEMBERS` is the default panel, two or more of
+the models offered, comma-separated, and `ENSEMBLE_SYNTHESIZER` the default synthesizer, one model
+offered outside the panel: the local model, or a model allowed in a provider's `*_MODELS`. With the
+flag `false`, empty or unset, nothing changes, `doctor` included. **Setting or changing any of them
+takes `make up`, which empties the library** (see Running). A fault in them, such as a name that
+isn't offered, a panel of one, or the synthesizer in the panel, stops the app at startup, naming the
+setting and the models offered: fixing it takes another `make up`, which empties the library again.
+`doctor` shows the defaults in a row of their own, `ensemble`.
+
+**Another panel for a request.** In a tab, with Ensemble picked, "Panel" and "Synthesizer" start at
+the defaults; a change applies to that tab's requests until the page is loaded again, and the notice
+follows it at once. In a command, `--member`, repeated, replaces the default panel, and
+`--synthesizer` the default synthesizer, each alone:
+
+```bash
+docker compose exec app book-rag ask "What is the harm principle?" --book book_001 --ensemble
+docker compose exec app book-rag ask "What is the harm principle?" --ensemble --member gpt-oss:20b --member gpt-6.2-sol --synthesizer claude-opus-5-5
+docker compose exec app book-rag summarize book_001 4 --ensemble --save
+```
+
+Any model offered takes either role, from any provider, the local one included. Trust a model in
+either only once it has passed the integration tests (see Cloud models), which also run each
+allowed model, and the local one, as the synthesizer, on answers and summaries written for the test.
+
+**What goes where.** Before anything is sent, the notice names every model, and what each one gets.
+The members get what a single model would: the question and the passages found, or the chapter's
+text. The synthesizer gets the question, the same passages, and the members' answers under letters,
+in an order drawn for each request, without their models' names; or the members' summaries, as
+their models wrote them, and the chapter's text when it fits. A member's reasoning is never sent.
+So one provider's output goes to another, and each provider's terms, linked above, govern its
+outputs as well as what it is sent.
+
+**The passages.** The search runs once, and its passages are fitted once, for every model of the
+request, numbered the same way for all: `[3]` means one passage in every answer and in the
+synthesis. The synthesizer's window has to hold them beside every member's answer at its token
+limit. So the local model, with its 8K window, narrows every member's passages, in the panel or as
+the synthesizer: the Research tab's count of passages in the context shows it.
+
+**When a model fails.** A member that fails is said as it happens: in the Chat tab's status and in
+its accordion, which loses the text it had written and says how long it was waited on, in the
+Summarization tab's progress, and on the commands' standard error. The final answer is written from the other members'. When every member
+fails, the local model answers alone, from the same search, unless it was a member, and the report
+says so: then the request ends with an error listing every failure. When every member that answered found nothing in
+the passages, the answer says so, in the language they were asked to answer in, and the
+synthesizer isn't asked. When the synthesizer fails, or
+the answers don't fit its window, which they are never cut to, the members' answers stand, without
+a final one, and without letters when nothing was sent: `ask` prints them and exits with status 1, and no final answer or summary is saved or
+offered for download, though each member's still is. A failed summary synthesis is reported with
+the step it failed at, the tokens it had spent, which were billed, and whether the chapter's text
+went with the summaries; a synthesis that didn't fit says that nothing was sent. A member or a
+synthesizer whose reply came back without text, its whole limit spent on reasoning, was billed for
+it too, and its failure gives the tokens that reply spent.
+
+**What it shows.** The Chat tab streams each member into an accordion of its own, in the panel's
+order, under the final answer. Each is titled with its model, such as
+`claude-opus-5-5 · Anthropic: writing…`, then `answered in 23.4 s`, and is closed until you open it,
+so that only the final answer, streamed into the main box, is open. Inside, the member's answer ends
+with its sources, time and tokens: unscored. "Download the answer", under the final answer's
+sources, saves it as a Markdown file, `answer_<the question's words>.md`: the question as its
+title, the answer, its sources, and a note naming the synthesizer and the members it drew on. Each
+member's "Download this answer" saves that member's the same way, its model's name ending the
+file's. The Chat tab offers these downloads only with the ensemble on, a single model's answer
+included then. The Summarization tab shows each member's summary, with its report line, in an
+accordion of its own titled with its model, closed until you open it, and its "Download this
+summary" saves it with the model's name ending the file's, even when the synthesizer failed. The
+Research tab shows the synthesis
+prompt, the members' prompt, one for all, even when every member failed, and a row per member; after
+a single model's answer, it shows no members' prompt. `ask`
+says each member's end on standard error, streams the final answer, then prints each member's
+whole, under its letter; `summarize` prints each member's summary followed by its report line: its
+steps, its time and, for a cloud model, its tokens. A
+saved summary's JSON file holds an `ensemble` record naming the synthesizer, whether it read the
+chapter, and each member with its letter, outcome and tokens; the members' summaries aren't saved.
+`reindex-all --regenerate-summaries` keeps a synthesized summary as it is, whichever model the
+synthesizer was, and writes again with the local model one that the local model wrote alone after
+the panel failed. A downloaded summary's note names the synthesizer and the members.
+
+**Costs and time.** An ensemble's answer bills every member and the synthesizer, and each one's
+reply check where its profile asks for one: about three requests where a single model makes one,
+the synthesizer's the longest, since it reads every answer. A summary reads the chapter once per
+member, and again for the synthesis when it fits. The members are asked at the same time, so the
+panel takes as long as its slowest member; the synthesis then adds its own time. With the owner's
+panel, a question on one chapter took 38.8 s, its members 4.5 s and 8.8 s, and the synthesizer's
+thinking the rest; a chapter's summary took 51.9 s. A request abandoned midway, its page closed,
+never asks the synthesizer if it hadn't been asked yet, but the members already asked run to their
+end, and are billed; an interrupted command stops at once. Anyone who can open the interface, or
+call its API, can spend every key that a request uses (see Deployment notes).
+
+**Measured.** A benchmark compared a local panel, `gemma4:12b` and `qwen3.5:9b` with `gpt-oss:20b`
+synthesizing, with each of the three alone, `gpt-oss:20b` judging (`docs/benchmark-results.md`,
+Ensembles). By the rule fixed before the run, which sets the ensemble against its synthesizer
+alone:
+- **Answers: no better.** No metric was better by an interval that excludes zero. Language
+  consistency was worse, all of it from the sentence of a panel that abstained, then written in
+  English and now in the members' language.
+- **Summaries: better than `gpt-oss:20b` alone** in argument coverage and citation traceability,
+  and worse in nothing, on six chapters. They were no better than `gemma4:12b` alone: most of the
+  gain was on the novel, which gemma4 summarizes far better than `gpt-oss:20b`.
+
+An answer read at least three times the tokens of one model's, and a summary 1.7 times: that run
+left out the tokens of the members' reply checks, which the benchmark's rows count since. The cloud
+panel isn't measured: benchmarks run local models only, so whether it beats one cloud model alone
+is unknown.
+
 ## Benchmarks
 
 Comparing configurations under controlled conditions is the point of this project, so the
 benchmarks are a first-class part of it. The runner, the metrics and the report are in
 `app/evaluation`. `benchmarks/` itself is ignored by git: the dataset's last version is in
 `specs/005-markdown-only/benchmarks/`, with the experiment that feature added, `no_reranking` is
-in `specs/007-retrieval-rows/benchmarks/`, the other experiments' last versions are in commit
+in `specs/007-retrieval-rows/benchmarks/`, `ensemble_generation` and `ensemble_summarization` are in
+`specs/013-llm-ensemble/benchmarks/`, the other experiments' last versions are in commit
 `c7bb785`, and `docs/benchmark-results.md` records what the runs found. The books are never in the
 repository (see the dataset, below). Neither the image nor a mount brings `benchmarks/` into the
 app container, so a run starts by copying it in, and ends by copying the results out before the
@@ -641,6 +770,7 @@ git archive c7bb785 benchmarks/experiments | tar -x           # the experiments
 rm benchmarks/experiments/extraction.yaml                     # a kind that no longer exists
 cp -r specs/005-markdown-only/benchmarks/. benchmarks/        # the dataset, and markdown_books.yaml
 cp -r specs/007-retrieval-rows/benchmarks/. benchmarks/       # no_reranking.yaml
+cp -r specs/013-llm-ensemble/benchmarks/. benchmarks/         # the two ensemble experiments
 # the three Markdown books go into benchmarks/books (see the dataset, below)
 docker compose cp -a benchmarks app:/app/                     # into the app container
 docker compose exec app book-rag pull-models --all            # every candidate model, about 40 GB
@@ -667,6 +797,22 @@ The experiments in that commit:
 | `generation`    | The four LLMs, on identical retrieved contexts                         | Faithfulness, correctness, relevance, citation accuracy, language, abstention             |
 | `summarization` | The four LLMs, on chapters with known key points                       | Argument coverage, concepts, consistency, coherence, completeness, citation traceability  |
 | `performance`   | The four LLMs, at 8K and 16K of context                                | Load time, time to first token, speeds, peak memory: the median of 3 runs after a warm-up |
+
+`ensemble_generation` and `ensemble_summarization`, in
+`specs/013-llm-ensemble/benchmarks/experiments/`, compare an ensemble of local models, `gemma4:12b` and `qwen3.5:9b` answering and `gpt-oss:20b`
+synthesizing, with each of the three alone, every variant at a 16K window. A variant's `ensemble`
+block names its panel and its synthesizer, each with a profile in `llm_profiles`, so a cloud model
+is refused before the run starts, and only a `generation` or `summarization` experiment can hold
+one: a retrieval or performance experiment asks no model to answer, and would measure something
+other than the variant's name says. Its members answer every question, or summarize every chapter,
+then the synthesizer writes every final one, then the judge scores them; a member's replies are
+computed once, and shared with the variant that runs its model alone. Its rows hold each member's
+answer or summary, its letter in the synthesis, and every model's tokens, which every row now
+records, a single variant's too, a failed one's included: what a reply without text or a summary's
+finished steps spent before the failure was billed, and counts. Its `total_seconds`, and the other
+time and step keys a single variant's row has, are the synthesis's alone, each member's time being
+its own `seconds`: an ensemble's request takes its slowest member's, then `synthesis_seconds`, so
+compare those, not `total_seconds`, with a single variant's. The setup above copies the two files in with the others.
 
 `markdown_books`, in `specs/005-markdown-only/benchmarks/experiments/`, is a `retrieval`
 experiment with one variant, the default configuration. It ran on two versions of the code and of
@@ -768,6 +914,8 @@ first look.
   variables Google's library reads on its own, such as `GOOGLE_API_KEY`, can change it, and no
   other Google variable is passed to the container. ChromaDB's collections never take an embedding
   function, so its Google one, which reads `GEMINI_API_KEY`, never runs.
+- With the ensemble on, one request spends the keys of every provider in its panel and of its
+  synthesizer's: a page left open to others lets them spend all of them (see Ensembles).
 - `config/` is copied into the image, and nothing mounts it. `make up` applies a change by
   rebuilding, which empties the library (see Running). To keep the library, copy the change in
   and restart: `docker compose cp config/. app:/app/config`, then `docker compose restart app`.
@@ -789,7 +937,9 @@ service names. So do a cloud provider's key and allowed models, `ANTHROPIC_API_K
 `ANTHROPIC_MODELS` for Claude, `OPENAI_API_KEY` and `OPENAI_MODELS` for OpenAI, `GEMINI_API_KEY`
 and `GEMINI_MODELS` for Google, read apart from the rest, so that nothing that records the
 configuration, such as a benchmark's result, holds a key. A cloud model takes `config/generation.yaml`'s token limits but not its temperature; the rest
-of its settings are its provider's profile.
+of its settings are its provider's profile. The ensemble's three settings, `ENSEMBLE_ENABLED`,
+`ENSEMBLE_MEMBERS` and `ENSEMBLE_SYNTHESIZER`, are read apart from the rest too, and checked against
+the models offered at startup (see Ensembles).
 
 ## Layout
 
@@ -801,7 +951,8 @@ app/
   ingestion/       # from a file to chunks: loaders, normalization, structure, chunking
   embeddings/      # the embedding provider interface and Ollama behind it
   retrieval/       # dense, BM25, fusion, reranking and the pipeline around them
-  generation/      # the LLM providers, local and cloud, the model choices, questions, summaries, prompts and citations
+  generation/      # the LLM providers, local and cloud, the model choices, questions, summaries, prompts and citations,
+                   # and the ensemble: its panels, its answers and its summaries
   storage/         # the catalog in SQLite, ChromaDB, and the library's files
   services/        # the operations: what both Gradio and the commands call
   interface/       # the Gradio tabs, as thin as they can be

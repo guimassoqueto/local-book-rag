@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from app.config.settings import Settings
 from app.errors import BookRagError
 from app.generation.choices import ModelChoices
+from app.generation.ensemble import PanelChoices
 from app.services.index_service import IndexService
 from app.storage.chroma import ChromaServer
 from app.utils.gpu import GpuStatus, query_gpu
@@ -30,6 +31,7 @@ class HealthService:
         indexes: IndexService,
         gpu_probe: Callable[[], GpuStatus | None] = query_gpu,
         models: ModelChoices | None = None,
+        panels: PanelChoices | None = None,
     ) -> None:
         self._settings = settings
         self._runtime = runtime
@@ -37,6 +39,7 @@ class HealthService:
         self._indexes = indexes
         self._gpu_probe = gpu_probe
         self._models = models
+        self._panels = panels
 
     def run(self, inference: bool = False, providers: bool = False) -> list[CheckResult]:
         """Run every check, without stopping at the first failure.
@@ -47,10 +50,15 @@ class HealthService:
             providers: also check the cloud providers, which sends each configured one its key and
                 its allowed models' names, and runs no inference (FR-021). A provider with one
                 setting only gets a failing row, with no request.
+
+        With the ensemble on, a row names its default panel and synthesizer, from the settings
+        (specs/013-llm-ensemble, FR-027).
         """
         checks = [self._ollama, self._chromadb, self._llm_model, self._embedding_model, self._gpu, self._index]
         if inference:
             checks += [self._embedding_inference, self._llm_inference]
+        if self._panels is not None and self._panels.enabled:
+            checks.append(self._ensemble)
         results = [self._guarded(check) for check in checks]
         if providers and self._models is not None:
             rows = self._models.setting_problems() + self._models.check()
@@ -123,6 +131,13 @@ class HealthService:
         loaded = next((model for model in self._runtime.loaded_models() if model.name == llm.model), None)
         placement = f"{loaded.gpu_fraction:.0%} of {loaded.size_bytes / 1e9:.1f} GB on GPU" if loaded else "not loaded"
         return CheckResult("llm inference", bool(answer), f"answered {answer!r}, {placement}")
+
+    def _ensemble(self) -> CheckResult:
+        """The default panel and synthesizer, which startup checked. Contacts nothing."""
+        options = self._panels.describe(None, None)
+        members = ", ".join(f"{option.name} ({option.provider_label})" for option in options.members)
+        synthesizer = f"{options.synthesizer.name} ({options.synthesizer.provider_label})"
+        return CheckResult("ensemble", True, f"members {members}; synthesizer {synthesizer}")
 
 
 def _describe(info: ModelInfo) -> str:

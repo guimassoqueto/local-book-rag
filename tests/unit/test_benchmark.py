@@ -1,8 +1,10 @@
 import csv
 import json
 import re
+import time
 from collections import Counter
 from dataclasses import replace
+from random import Random
 
 import pytest
 import yaml
@@ -11,7 +13,7 @@ from pydantic import ValidationError
 from app.config.settings import EnvironmentSettings, JudgeConfig
 from app.container import Container
 from app.container import assemble as assemble_the_application
-from app.errors import ConfigurationError, ModelNotFoundError, ServiceUnavailableError
+from app.errors import ConfigurationError, GenerationError, ModelNotFoundError, ServiceUnavailableError
 from app.evaluation import benchmark
 from app.evaluation.benchmark import (
     BenchmarkRunner,
@@ -32,7 +34,7 @@ from app.evaluation.retrieval_metrics import (
     recall_at_k,
     reciprocal_rank,
 )
-from app.generation.base import GenerationParameters
+from app.generation.base import FINISHED_BY_LENGTH, GenerationParameters
 from app.generation.choices import ModelChoices
 from app.generation.question_answering import QuestionAnsweringService
 from app.services.health_service import HealthService
@@ -748,3 +750,388 @@ def test_a_workspace_is_assembled_without_the_environment_so_it_offers_no_cloud_
     assert assembled and all("environ" not in options for options in assembled)
     workspace = assemble_the_application(settings, EnvironmentSettings(data_dir=tmp_path / "workspace"))
     assert not workspace.models.has_cloud()
+
+
+# Ensemble variants of local models (specs/013-llm-ensemble, contracts/benchmark.md, research.md R11)
+
+PANEL = {"members": ["gemma4:12b", "qwen3.5:9b"], "synthesizer": "qwen3:14b"}
+VERDICT = {"covered": True, "concept_preservation": 5, "factual_consistency": 4, "coherence": 3, "completeness": 2}
+
+
+def ensemble_experiment(kind, *singles, panel=PANEL, first=False):
+    """An experiment with a single variant for each model given, and an ensemble variant, last unless first."""
+    variants = [
+        VariantConfig(name=model.replace(":", "_").replace(".", "_"), overrides={"llm": {"model": model}})
+        for model in singles
+    ]
+    ensemble = VariantConfig(name="ensemble", ensemble=panel)
+    ordered = [ensemble, *variants] if first else [*variants, ensemble]
+    return Experiment(name="test", kind=kind, description="A test.", variants=tuple(ordered), judge=JUDGE)
+
+
+def answering_calls(llm):
+    """The requests that asked a model a question, leaving out its profile's check of its reply."""
+    return [call for call in llm.calls if call[0][0].content.startswith("You answer questions about books")]
+
+
+def drawn(key):
+    order = [0, 1]
+    Random(key).shuffle(order)
+    return [PANEL["members"][index] for index in order]
+
+
+@pytest.mark.parametrize(
+    ("panel", "message"),
+    [
+        (
+            {"members": ["gemma4:12b", "claude-opus-5-5"], "synthesizer": "qwen3:14b"},
+            "Variant ensemble: claude-opus-5-5 has no profile in llm_profiles. Benchmarks run local models only.",
+        ),
+        (
+            {"members": ["gemma4:12b", "qwen3.5:9b"], "synthesizer": "gemini-4-neon"},
+            "Variant ensemble: gemini-4-neon has no profile in llm_profiles. Benchmarks run local models only.",
+        ),
+        (
+            {"members": ["gemma4:12b"], "synthesizer": "qwen3:14b"},
+            "Variant ensemble: a panel needs two or more models.",
+        ),
+        (
+            {"members": ["qwen3.5:9b", "qwen3.5:9b"], "synthesizer": "qwen3:14b"},
+            "Variant ensemble: qwen3.5:9b is in the panel twice.",
+        ),
+        (
+            {"members": ["gemma4:12b", "gpt-oss:20b"], "synthesizer": "gpt-oss:20b"},
+            "Variant ensemble: gpt-oss:20b is in the panel, so it can't write the final answer.",
+        ),
+    ],
+)
+def test_an_ensemble_variant_that_breaks_a_rule_is_refused_before_any_model_is_asked(lab, models, panel, message):
+    runner, _, libraries, _ = lab
+
+    with pytest.raises(ConfigurationError) as raised:
+        runner.run(ensemble_experiment("generation", panel=panel))
+
+    assert str(raised.value) == message
+    assert libraries == {} and models == {}
+
+
+def test_the_ensemble_block_takes_a_panel_and_a_synthesizer_only():
+    with pytest.raises(ValidationError):
+        VariantConfig(name="ensemble", ensemble={"members": ["a", "b"], "synthesizer": "c", "judge": "d"})
+
+
+def test_an_ensemble_in_an_experiment_that_neither_answers_nor_summarizes_is_refused(lab, models):
+    runner, _, libraries, _ = lab
+    experiment = Experiment(
+        name="test", kind="retrieval", description="A test.", variants=(VariantConfig(name="e", ensemble=PANEL),)
+    )
+
+    with pytest.raises(ConfigurationError, match="^Variant e: an ensemble answers or summarizes"):
+        runner.run(experiment)
+
+    assert libraries == {}
+
+
+def test_the_members_answer_every_question_then_the_synthesizer_writes_then_the_judge_scores(lab, models, monkeypatch):
+    runner, *_ = lab
+    judged = []
+
+    class TimedJudge(FakeJudge):
+        def score(self, *arguments):
+            judged.append(time.perf_counter())
+            return super().score(*arguments)
+
+    monkeypatch.setattr(benchmark, "RagasJudge", TimedJudge)
+    models["qwen3:14b"] = (None, FakeLLM(["The synthesis [1]."]))
+
+    [row] = report_of(runner.run(ensemble_experiment("generation")))["rows"]
+
+    members = [models[name][1] for name in PANEL["members"]]
+    synthesizer = models["qwen3:14b"][1]
+    assert [len(answering_calls(llm)) for llm in members] == [1, 1]
+    assert max(llm.started[-1] for llm in members) < synthesizer.started[0] < judged[0]
+    assert (row["model"], row["outcome"], row["answer"], row["failed"]) == (
+        "qwen3:14b",
+        "synthesized",
+        "The synthesis [1].",
+        False,
+    )
+    assert row["faithfulness"] == 1.0
+
+
+@pytest.mark.parametrize("first", [False, True], ids=["single variant first", "ensemble first"])
+def test_a_members_reply_is_computed_once_and_shared_with_its_own_variant(lab, models, first):
+    runner, *_ = lab
+
+    report = report_of(runner.run(ensemble_experiment("generation", "gemma4:12b", first=first)))
+
+    assert len(answering_calls(models["gemma4:12b"][1])) == 1
+    assert report["shared"] == {"ensemble": {"gemma4:12b": "gemma4_12b"}}
+    rows = {row["variant"]: row for row in report["rows"]}
+    assert {member["model"]: member["shared"] for member in rows["ensemble"]["members"]} == {
+        "gemma4:12b": "gemma4_12b",
+        "qwen3.5:9b": None,
+    }
+    assert rows["gemma4_12b"]["answer"] == "{}"
+
+
+def test_the_letters_order_is_drawn_from_the_seed_and_the_question_and_repeats(lab, models):
+    runner, *_ = lab
+
+    first = report_of(runner.run(ensemble_experiment("generation")))["rows"][0]
+    again = report_of(runner.run(ensemble_experiment("generation")))["rows"][0]
+
+    assert first["order"] == again["order"] == drawn("0:q1")
+    letters = {member["model"]: member["letter"] for member in first["members"]}
+    assert [letters[model] for model in first["order"]] == ["A", "B"]
+
+
+@pytest.mark.parametrize(
+    ("failing", "outcome"),
+    [(("gemma4:12b", "qwen3.5:9b"), "every member failed"), (("qwen3:14b",), "synthesizer failed")],
+    ids=["every member", "the synthesizer"],
+)
+def test_a_question_the_ensemble_cant_answer_is_a_failed_row(lab, models, failing, outcome):
+    runner, *_ = lab
+    for name in failing:
+        models[name] = (None, FakeLLM(fail=GenerationError("No text.")))
+
+    [row] = report_of(runner.run(ensemble_experiment("generation")))["rows"]
+
+    assert (row["failed"], row["outcome"]) == (True, outcome)
+    assert "faithfulness" not in row and "answer" not in row
+
+
+def test_when_every_member_abstains_the_synthesizer_isnt_asked_and_the_abstention_is_judged(lab, models):
+    runner, *_ = lab
+    for name in PANEL["members"]:
+        models[name] = (None, FakeLLM(["[NO-EVIDENCE] The passages don't say."]))
+
+    [row] = report_of(runner.run(ensemble_experiment("generation")))["rows"]
+
+    assert (row["outcome"], row["abstained"], row["order"]) == ("all abstained", True, [])
+    assert row["abstention_quality"] == 0.0
+    assert "qwen3:14b" not in models
+
+
+def test_the_rows_record_the_members_and_every_variants_tokens(lab, models):
+    runner, *_ = lab
+    models["qwen3:14b"] = (None, FakeLLM(["The synthesis [1]."]))
+
+    directory = runner.run(ensemble_experiment("generation", "gemma4:12b"))
+
+    rows = {row["variant"]: row for row in report_of(directory)["rows"]}
+    ensemble, single = rows["ensemble"], rows["gemma4_12b"]
+    member = ensemble["members"][0]
+    assert set(member) == {
+        "letter",
+        "model",
+        "outcome",
+        "answer",
+        "abstained",
+        "invented_citations",
+        "prompt_tokens",
+        "completion_tokens",
+        "seconds",
+        "shared",
+    }
+    assert (member["model"], member["outcome"], member["answer"]) == ("gemma4:12b", "answered", "{}")
+    # gemma4:12b and qwen3.5:9b check their replies, which their provider bills: a member's tokens and
+    # time, and a single variant's tokens, are its answer's and its check's together (FR-031).
+    assert (member["prompt_tokens"], member["completion_tokens"], member["seconds"]) == (200, 40, 0.6)
+    assert (ensemble["synthesis_prompt_tokens"], ensemble["synthesis_completion_tokens"]) == (100, 20)
+    assert ensemble["synthesis_seconds"] == 0.3
+    assert (ensemble["prompt_tokens"], ensemble["completion_tokens"]) == (500, 100)
+    assert (single["prompt_tokens"], single["completion_tokens"]) == (200, 40)
+    # A single variant's time and speed stay its answer's own, as earlier runs recorded them.
+    assert single["total_seconds"] == 0.3
+    [written] = [
+        row for row in csv.DictReader((directory / "rows.csv").open(encoding="utf-8")) if row["variant"] == "ensemble"
+    ]
+    assert json.loads(written["members"])[0]["model"] == "gemma4:12b"
+    assert written["order"] == "; ".join(ensemble["order"])
+
+
+def test_the_environment_records_every_model_of_the_ensemble_and_how_its_order_is_drawn(lab, models):
+    runner, *_ = lab
+
+    report = report_of(runner.run(ensemble_experiment("generation")))
+
+    assert {"gemma4:12b", "qwen3.5:9b", "qwen3:14b"} <= set(report["environment"]["models"])
+    assert report["environment"]["ensemble_order"] == {
+        "seed": 0,
+        "answers": "Random(f'{seed}:{question.id}')",
+        "summaries": "Random(f'{seed}:{book}:{chapter}')",
+    }
+    assert report["experiment"]["variants"][-1]["ensemble"] == PANEL
+
+
+def test_a_single_variants_results_hold_nothing_of_the_ensemble(lab, models):
+    runner, *_ = lab
+
+    report = report_of(runner.run(experiment_of("generation", judge=JUDGE)))
+
+    assert "shared" not in report and "ensemble_order" not in report["environment"]
+    assert report["experiment"]["variants"][0]["ensemble"] is None
+
+
+def test_a_list_of_mappings_is_written_as_json_and_a_list_of_names_is_joined():
+    assert benchmark._cell([{"letter": "A", "model": "m"}]) == '[{"letter": "A", "model": "m"}]'
+    assert benchmark._cell(["a", "b"]) == "a; b"
+    assert benchmark._cell([]) == ""
+
+
+def test_an_ensemble_summarizes_in_the_same_phases_and_records_its_members(lab, models):
+    runner, *_ = lab
+    models[JUDGE.model] = (None, FakeLLM([json.dumps(VERDICT)]))
+    models["gemma4:12b"] = (None, FakeLLM(["## Chapter overview\nGemma says the quick brown fox jumps over the dog."]))
+    models["qwen3.5:9b"] = (None, FakeLLM(["## Chapter overview\nQwen says the fox goes back to the forest to rest."]))
+    models["qwen3:14b"] = (None, FakeLLM(["## Chapter overview\nThe quick brown fox jumps, then rests in the forest."]))
+
+    report = report_of(runner.run(ensemble_experiment("summarization", "gpt-oss:20b")))
+
+    rows = {row["variant"]: row for row in report["rows"]}
+    row = rows["ensemble"]
+    assert (row["model"], row["outcome"], row["strategy"], row["read_chapter"]) == (
+        "qwen3:14b",
+        "synthesized",
+        "synthesis",
+        True,
+    )
+    assert row["summary"].startswith("## Chapter overview\nThe quick brown fox jumps, then rests")
+    assert row["argument_coverage"] == 1.0
+    assert row["order"] == drawn("0:a_book:One")
+    member = row["members"][0]
+    assert set(member) == {
+        "letter",
+        "model",
+        "outcome",
+        "summary",
+        "steps",
+        "statements_without_source",
+        "prompt_tokens",
+        "completion_tokens",
+        "seconds",
+        "shared",
+    }
+    assert member["summary"] == "## Chapter overview\nGemma says the quick brown fox jumps over the dog."
+    assert (member["shared"], row["members"][1]["shared"]) == (None, None)
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (300, 60)
+    assert (row["synthesis_prompt_tokens"], row["synthesis_completion_tokens"]) == (100, 20)
+    assert row["synthesis_seconds"] >= 0
+    assert "prompt_tokens" in rows["gpt-oss_20b"] and "completion_tokens" in rows["gpt-oss_20b"]
+    members = [models[name][1] for name in PANEL["members"]]
+    synthesizer, judge = models["qwen3:14b"][1], models[JUDGE.model][1]
+    assert max(llm.started[-1] for llm in members) < synthesizer.started[0] < judge.started[-1]
+
+
+def summarization_with(models, synthesizer):
+    models[JUDGE.model] = (None, FakeLLM([json.dumps(VERDICT)]))
+    models["gemma4:12b"] = (None, FakeLLM(["## Chapter overview\nGemma says the quick brown fox jumps over the dog."]))
+    models["qwen3.5:9b"] = (None, FakeLLM(["## Chapter overview\nQwen says the fox goes back to the forest to rest."]))
+    models["qwen3:14b"] = (None, synthesizer)
+
+
+def test_a_failed_summary_synthesis_keeps_the_tokens_spent_and_the_members_letters(lab, models):
+    runner, *_ = lab
+    summarization_with(models, FakeLLM(fail=GenerationError("No text.")))
+
+    rows = {row["variant"]: row for row in report_of(runner.run(ensemble_experiment("summarization")))["rows"]}
+
+    row = rows["ensemble"]
+    assert (row["failed"], row["outcome"], row["read_chapter"]) == (True, "synthesizer failed", True)
+    # It was sent: the members kept their letters, and the row its tokens, as a failed answer's does (FR-031).
+    assert row["order"] == drawn("0:a_book:One")
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (200, 40)
+    assert (row["synthesis_prompt_tokens"], row["synthesis_completion_tokens"]) == (0, 0)
+
+
+def test_a_summary_synthesis_too_long_to_send_gives_no_letters_and_no_synthesis_tokens(lab, models):
+    runner, *_ = lab
+    summarization_with(models, FakeLLM(["## Chapter overview\nNever written."], context_size=60))
+
+    [row] = report_of(runner.run(ensemble_experiment("summarization")))["rows"]
+
+    # Never sent, as in the app: no member stands for a letter (data-model.md, letter_of).
+    assert (row["failed"], row["outcome"], row["order"]) == (True, "synthesizer failed", [])
+    assert all(member["letter"] is None for member in row["members"])
+    assert (row["synthesis_prompt_tokens"], row["prompt_tokens"]) == (None, 200)
+    assert models["qwen3:14b"][1].calls == []
+
+
+def test_a_failed_single_row_has_its_token_fields(lab, models):
+    runner, *_ = lab
+    models["gemma4:12b"] = (None, FakeLLM(fail=GenerationError("No text.")))
+
+    rows = report_of(runner.run(experiment_of("generation", judge=JUDGE)))["rows"]
+
+    # Every row has the two fields, null when nothing is known (contracts/benchmark.md).
+    assert rows and all(row["failed"] for row in rows)
+    assert all((row["prompt_tokens"], row["completion_tokens"]) == (None, None) for row in rows)
+
+
+def test_an_answer_synthesis_too_long_to_send_gives_no_letters(lab, models):
+    runner, *_ = lab
+    models["qwen3:14b"] = (None, FakeLLM(["Never written."], context_size=60))
+
+    [row] = report_of(runner.run(ensemble_experiment("generation")))["rows"]
+
+    # Never sent, as in the app: no member stands for a letter (data-model.md, letter_of).
+    assert (row["failed"], row["outcome"], row["order"]) == (True, "synthesizer failed", [])
+    assert all(member["letter"] is None for member in row["members"])
+    assert row["synthesis_prompt_tokens"] is None
+    assert models["qwen3:14b"][1].calls == []
+
+
+def without_text():
+    """A model whose whole limit goes on reasoning: its reply comes back to its end, without text, and
+    is billed (FR-031)."""
+    return FakeLLM([""], finish_reasons=[FINISHED_BY_LENGTH])
+
+
+def test_a_reply_that_came_back_without_text_keeps_its_tokens_in_the_member_and_the_single_rows(lab, models):
+    runner, *_ = lab
+    models["gemma4:12b"] = (None, without_text())
+    models["qwen3:14b"] = (None, FakeLLM(["The synthesis [1]."]))
+
+    rows = {
+        row["variant"]: row for row in report_of(runner.run(ensemble_experiment("generation", "gemma4:12b")))["rows"]
+    }
+
+    ensemble, single = rows["ensemble"], rows["gemma4_12b"]
+    failed = {member["model"]: member for member in ensemble["members"]}["gemma4:12b"]
+    assert (failed["outcome"], failed["prompt_tokens"], failed["completion_tokens"]) == ("failed", 100, 20)
+    # qwen3.5:9b's answer and check, 200 + 40, and the synthesis's, 100 + 20, with the failed member's.
+    assert (ensemble["prompt_tokens"], ensemble["completion_tokens"]) == (400, 80)
+    # Its own variant counts it alike, so that the ensemble and its baseline compare (contracts/benchmark.md).
+    assert (single["failed"], single["prompt_tokens"], single["completion_tokens"]) == (True, 100, 20)
+
+
+def test_a_synthesis_that_came_back_without_text_keeps_its_tokens_and_the_members_letters(lab, models):
+    runner, *_ = lab
+    models["qwen3:14b"] = (None, without_text())
+
+    [row] = report_of(runner.run(ensemble_experiment("generation")))["rows"]
+
+    assert (row["failed"], row["outcome"], row["order"]) == (True, "synthesizer failed", drawn("0:q1"))
+    assert (row["synthesis_prompt_tokens"], row["synthesis_completion_tokens"]) == (100, 20)
+    assert row["synthesis_seconds"] is None
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (500, 100)
+
+
+def test_a_failed_summary_keeps_the_tokens_its_steps_spent_in_the_member_and_the_single_rows(lab, models):
+    runner, *_ = lab
+    summarization_with(models, FakeLLM(["## Chapter overview\nThe quick brown fox jumps, then rests in the forest."]))
+    # Its step came back without text, after it was billed.
+    models["gemma4:12b"] = (None, FakeLLM([""]))
+
+    report = report_of(runner.run(ensemble_experiment("summarization", "gemma4:12b")))
+
+    rows = {row["variant"]: row for row in report["rows"]}
+    ensemble, single = rows["ensemble"], rows["gemma4_12b"]
+    failed = {member["model"]: member for member in ensemble["members"]}["gemma4:12b"]
+    assert (failed["outcome"], failed["prompt_tokens"], failed["completion_tokens"]) == ("failed", 100, 20)
+    # qwen3.5:9b's summary and the synthesis's, 100 + 20 each, with the failed member's.
+    assert (ensemble["prompt_tokens"], ensemble["completion_tokens"]) == (300, 60)
+    assert (single["failed"], single["prompt_tokens"], single["completion_tokens"]) == (True, 100, 20)
+    assert len(models["gemma4:12b"][1].calls) == 1  # written once, for both variants

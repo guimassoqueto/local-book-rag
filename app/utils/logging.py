@@ -88,6 +88,18 @@ def log_event(logger: logging.Logger, message: str, level: int = logging.INFO, *
 
 
 @contextmanager
+def tagged(**fields: Any) -> Iterator[None]:
+    """Tag every log line inside with these fields, such as the execution ID of a request already
+    under way, without an operation's start and end lines. Not across a generator's yields, which
+    Gradio resumes from other contexts."""
+    token = _operation_fields.set({**(_operation_fields.get() or {}), **fields})
+    try:
+        yield
+    finally:
+        _operation_fields.reset(token)
+
+
+@contextmanager
 def operation(logger: logging.Logger, name: str, **fields: Any) -> Iterator[str]:
     """Log the start, end and duration of an operation, tagging every log line inside it.
 

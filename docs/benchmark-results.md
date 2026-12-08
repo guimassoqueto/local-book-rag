@@ -1,10 +1,11 @@
 # Benchmark results
 
-What the experiments in `benchmarks/experiments` found, from 2026-11-07 to 11, and from 2026-11-19
-to 20 for the Markdown books. The result files are no longer kept, and `benchmarks/` isn't in the
-repository: the experiments' last versions are in commit `c7bb785`, except `no_reranking`'s, in
-`specs/007-retrieval-rows/benchmarks/`, and the dataset's, whose books became Markdown in v0.5.0,
-is in `specs/005-markdown-only/benchmarks/`. So this page is the record of the runs. Until "The
+What the experiments in `benchmarks/experiments` found, from 2026-11-07 to 11, from 2026-11-19
+to 20 for the Markdown books, and on 2026-12-06 and 07 for the ensembles. The result files are no
+longer kept, and `benchmarks/` isn't in the repository: the experiments' last versions are in
+commit `c7bb785`, except `no_reranking`'s, in `specs/007-retrieval-rows/benchmarks/`, and the
+ensembles', in `specs/013-llm-ensemble/benchmarks/`. The dataset's, whose books became Markdown
+in v0.5.0, is in `specs/005-markdown-only/benchmarks/`. So this page is the record of the runs. Until "The
 Markdown books", every run read the original PDF and EPUBs. Every number in it comes from those
 files, and `book-rag benchmark-report` showed each run with the paired comparisons quoted below.
 
@@ -602,6 +603,140 @@ what outranked the evidence on `main` stays an inference. The results are
 `benchmarks/results/markdown_books_20261120T120252852034Z` and
 `no_reranking_20261120T120838819176Z`, outside the repository.
 
+## Ensembles
+
+`specs/013-llm-ensemble` compared a panel of `gemma4:12b` and `qwen3.5:9b`, with `gpt-oss:20b`
+synthesizing, against each of the three models alone. Every variant ran at a 16K window, and
+`gpt-oss:20b` judged, as in Generation and Summarization. The rule was fixed before the runs: the
+README may say that the ensemble answers or summarizes better than `gpt_oss_20b`, its synthesizer
+alone, only when at least one of the kind's metrics is better, by an interval that excludes zero,
+and none is worse. The comparisons with the members go through the judge's own model, which wrote
+every synthesis, so they favor the ensemble and are read that way. The members' replies are the
+single variants' own (`shared` in the result), so comparing the ensemble with its members compares
+the synthesis alone.
+- **Commit and date**: the branch's code before its first commit, on `25bc1d8`, recorded as
+  `v0.12.0-dirty`, on 2026-12-06 and 07, with Ollama 0.40.15 and dataset `cd57a42a6369`.
+- **Digests**: gemma4:12b `6114515d63c1`, gpt-oss:20b `f38aa0c53da5`, qwen3.5:9b `56671c2ab938`,
+  qwen3-embedding:0.6b `ac6da0dfba84`.
+- **Generation**: `ensemble_generation_20261206T204648933383Z`, 3 h 19 min.
+- **Summarization**: `ensemble_summarization_20261207T000531154524Z`, 42 min.
+- **Before them**: a sample of each, with `--limit 1`. A copy of the generation experiment whose
+  panel named `claude-opus-5-5` was refused before anything ran: "Variant ensemble:
+  claude-opus-5-5 has no profile in llm_profiles. Benchmarks run local models only."
+
+**Answers.** The judge produced no answer relevance for any row, in any variant: RAGAS failed
+with "Event loop is closed" (bead `iss-9bq`, older than this feature). So relevance is left out,
+and the other five metrics decide.
+
+| Variant | Faithfulness | Correctness | Citation accuracy | Language consistency | Abstention quality |
+| --- | --- | --- | --- | --- | --- |
+| gpt_oss_20b | 0.818 (71) | 0.725 (71) | 0.901 (71) | 1.000 | 0.956 |
+| gemma4_12b | 0.825 (73) | 0.714 (73) | 0.973 (73) | 1.000 | 0.978 |
+| qwen3_5_9b | 0.797 (73) | 0.677 (73) | 0.986 (73) | 1.000 | 0.978 |
+| ensemble | 0.829 (73) | 0.716 (73) | 0.973 (73) | 0.944 | 0.978 |
+
+| Compared with gpt_oss_20b | Faithfulness | Correctness | Citation accuracy | Language consistency | Abstention quality |
+| --- | --- | --- | --- | --- | --- |
+| gemma4_12b | −0.010 (−0.097 to +0.069) | −0.004 (−0.052 to +0.043) | **+0.072 (+0.014 to +0.145)** | 0 | +0.022 (−0.033 to +0.078) |
+| qwen3_5_9b | −0.010 (−0.084 to +0.064) | −0.043 (−0.091 to +0.003) | **+0.086 (+0.029 to +0.157)** | 0 | +0.022 (−0.022 to +0.067) |
+| ensemble | +0.014 (−0.075 to +0.103) | −0.007 (−0.052 to +0.040) | +0.071 (0.000 to +0.143) | **−0.056 (−0.111 to −0.011)** | +0.022 (−0.022 to +0.067) |
+
+- **By the rule, the ensemble doesn't answer better than `gpt-oss:20b` alone.** No metric is
+  better: citation accuracy's interval reaches zero, while each member's own clears it. One metric
+  is worse.
+- **The language lost was the app's own sentence.** All five losses are *Quincas Borba*'s
+  unanswerable questions, on which both members abstained, in Portuguese. The answer was then
+  FR-012's fixed sentence, in English. The sentence is now written in the language the members
+  were asked to answer in (`docs/decisions.md`, Ensembles). Replayed over the run's 16 rows where
+  every member abstained, which no model wrote, language consistency is 1.000, no different from
+  `gpt_oss_20b`'s, and nothing else changes. So the verdict stands: no better.
+- **Outcomes.** 74 answers were synthesized. In 16, every member abstained: the 15 unanswerable
+  questions and `on_liberty_multi_section_04`, which `gpt-oss:20b` alone answered with
+  faithfulness 0.56 and correctness 0.37. No member failed. The one other abstention,
+  `quincas_borba_conceptual_05`, was the synthesizer's: it set gemma's answer aside, as
+  `gpt-oss:20b` alone abstained, and the evidence hadn't been retrieved.
+- **No sign of order or length bias.** Where the two answers differed, the synthesis was closer
+  to the one shown first in 35 of 61 questions, and to the longer one in 29 of 61.
+- **Length beside its members'.** Without its citation numbers, a synthesis ran a median of 158
+  words, between gemma's 133 and qwen's 177, and about as long as the mean of its two drafts, a
+  median ratio of 1.02. It was longer than both drafts in 24 of the 72 questions both members
+  answered, and shorter than both in 14.
+- **Right answers it lost.** In two questions, a member scored at least 0.7 for correctness and the
+  synthesis 0.3 or more below it:
+  - `think_python_conceptual_02`: the synthesis says what both members said, quoting the same
+    sentences, and scored 0.32 against their 0.91 and 0.84. That is the judge's noise, not a lost
+    answer.
+  - `quincas_borba_conceptual_04`, 0.65 against gemma's 0.97: the synthesis, below, that dropped
+    both members' citations and added a reading the passage doesn't give.
+
+  No other synthesis scored below a member that the judge scored right.
+- **Against its members.** The synthesis's correctness was above both members' in 33 of 72
+  questions, and below both in 18. Its faithfulness was above both in 15, and below both in 14.
+  Paired, its correctness was +0.040 over `qwen3.5:9b`'s (+0.0005 to +0.080), and no different
+  from `gemma4:12b`'s. That comparison goes through the judge's model.
+- **What the zeros were.** The synthesis's faithfulness was 0 four times:
+  - `on_liberty_factual_09` and `on_liberty_chapter_specific_01` follow members that the judge
+    scored 0.75 to 1.0, so their zeros are the judge's noise.
+  - `quincas_borba_factual_09` is word for word `gpt-oss:20b`'s own answer, which also scored 0:
+    it names Palha where the passage says Christiano (Known limitations).
+  - `quincas_borba_multi_section_05` is a real overreach: a table of four homes, from passages
+    that name two moves, where `gpt-oss:20b` alone abstained.
+
+  One synthesis, `quincas_borba_conceptual_04`, dropped both members' citations and added a reading
+  that the passage doesn't give.
+- **Cost.** An ensemble answer read a median of 6,595 tokens and generated 577, against 2,084 and
+  170 for `gpt-oss:20b` alone. The synthesis alone took a median of 3.4 s, 7.5 s at most, after
+  members that took a median of 2.4 s, gemma, and 3.8 s, qwen. These are lower bounds for the
+  ensemble, and for `gemma4:12b` and `qwen3.5:9b` alone: the run counted each answer's own tokens
+  and time, not those of the reply check that both models' profiles add to an answer, and that
+  their provider bills too. `gpt-oss:20b` checks no reply, so its figures are whole. The rows count
+  the check since, and the run wasn't repeated for it.
+
+**Summaries.** Chunks covered was 1.000 for every variant, and the rule leaves it out. The judge
+scored no rubric for `qwen3.5:9b`'s summary of *On Liberty*'s chapter II, which is left out.
+
+| Variant | Argument coverage | Concept preservation | Factual consistency | Coherence | Completeness | Citation traceability |
+| --- | --- | --- | --- | --- | --- | --- |
+| gpt_oss_20b | 0.518 | 0.917 | 0.917 | 0.958 | 0.833 | 0.858 |
+| gemma4_12b | 0.611 | 1.000 | 0.917 | 0.958 | 0.875 | 0.971 |
+| qwen3_5_9b | 0.609 | 0.850 (5) | 0.850 (5) | 0.800 (5) | 0.700 (5) | 0.910 |
+| ensemble | 0.665 | 1.000 | 1.000 | 0.917 | 0.917 | 0.962 |
+
+| Compared with gpt_oss_20b | Argument coverage | Concept preservation | Factual consistency | Coherence | Completeness | Citation traceability |
+| --- | --- | --- | --- | --- | --- | --- |
+| gemma4_12b | +0.094 (−0.064 to +0.269) | +0.083 (0.000 to +0.167) | 0.000 (−0.125 to +0.125) | 0.000 (−0.125 to +0.125) | +0.042 (0.000 to +0.125) | **+0.113 (+0.024 to +0.210)** |
+| qwen3_5_9b | +0.092 (−0.042 to +0.231) | −0.050 (−0.200 to +0.100) | −0.050 (−0.200 to +0.100) | **−0.150 (−0.250 to −0.050)** | −0.100 (−0.200 to 0.000) | +0.052 (−0.029 to +0.167) |
+| ensemble | **+0.147 (+0.042 to +0.256)** | +0.083 (0.000 to +0.167) | +0.083 (0.000 to +0.167) | −0.042 (−0.167 to +0.083) | +0.083 (−0.083 to +0.208) | **+0.104 (+0.011 to +0.208)** |
+
+- **By the rule, the ensemble summarizes better than `gpt-oss:20b` alone.** Argument coverage and
+  citation traceability are better, by intervals that exclude zero, and no metric is worse.
+- **What that rests on.** The dataset's six chapters are too few to separate models (Known
+  limitations). Most of the gain is in *Quincas Borba*'s two chapters:
+  - Alone, `gpt-oss:20b` covered 0.22 and 0.30 of their key points, and the ensemble 0.56 and
+    0.60, near `gemma4:12b`'s 0.67 and 0.50.
+  - The citation traceability of those summaries rose from 0.78 and 0.64 to 1.00 and 0.96.
+
+  That is the novel that `gpt-oss:20b` summarizes poorly and gemma4 well (Recommendations).
+- **Against its members.** No metric differs from `gemma4:12b`'s. Against `qwen3.5:9b`, concept
+  preservation, +0.150 (+0.050 to +0.250), and completeness, +0.200 (+0.050 to +0.350), are
+  better, on the five chapters the judge scored for qwen. Both comparisons go through the judge's
+  model.
+- **Not length.** Without its references, a synthesis ran a median of 675 words, the same as
+  `gpt-oss:20b`'s 676, and between its members', 647 for gemma's and 837 for qwen's. It was shorter
+  than both drafts in *On Liberty*'s chapters II and V, longer than both in *Quincas Borba*'s
+  chapter L, by about 60 words, and between them in the other three.
+- **What each synthesis kept.**
+  - Every synthesis kept the type's seven sections, in the book's language, cited by lookup, and
+    mentioned no draft.
+  - The synthesizer read the chapter in four of the six. *On Liberty*'s chapters II and V didn't
+    fit beside the summaries, so those two were written from the summaries alone.
+  - Each synthesis was closer to gemma's summary in five of six chapters, and gemma's was shown
+    first in four: six chapters can't tell position from model.
+  - qwen's summary of chapter V ran 2,533 words with six of the seven sections. Its length and the
+    missing section didn't carry over: the synthesis ran 671 words, with all seven.
+- **Cost.** Over the six chapters, the ensemble read 170,531 tokens and generated 38,495, against
+  101,132 and 28,187 for `gpt-oss:20b` alone. Each synthesis took 12 to 15 s after its members.
+
 ## Recommendations
 
 The defaults stay as they are. These are what the results suggest changing, and what each change
@@ -690,17 +825,19 @@ application as well as in the benchmarks. `docs/decisions.md` has the detail of 
 ## Reproducing
 
 The experiments come from commit `c7bb785`, the dataset from
-`specs/005-markdown-only/benchmarks/`, and `no_reranking` from
-`specs/007-retrieval-rows/benchmarks/`. Its three books are Markdown conversions, rebuilt from their
-originals with the conversion `books.yaml` records, and checked against their checksums before
-anything runs (README, Benchmarks). The app container has to be given them: no folder of the host
-is mounted in it. The results stay in the container until copied out.
+`specs/005-markdown-only/benchmarks/`, `no_reranking` from
+`specs/007-retrieval-rows/benchmarks/`, and the two ensembles from
+`specs/013-llm-ensemble/benchmarks/`. The dataset's three books are Markdown conversions, rebuilt
+from their originals with the conversion `books.yaml` records, and checked against their checksums
+before anything runs (README, Benchmarks). The app container has to be given them: no folder of the
+host is mounted in it. The results stay in the container until copied out.
 
 ```bash
 git archive c7bb785 benchmarks/experiments | tar -x
 rm benchmarks/experiments/extraction.yaml
 cp -r specs/005-markdown-only/benchmarks/. benchmarks/
 cp -r specs/007-retrieval-rows/benchmarks/. benchmarks/
+cp -r specs/013-llm-ensemble/benchmarks/. benchmarks/
 # the three Markdown books into benchmarks/books, as books.yaml names them
 docker compose cp -a benchmarks app:/app/
 docker compose exec app book-rag pull-models --all          # every candidate model
@@ -713,6 +850,8 @@ make benchmark EXPERIMENT=historical_spelling  # about 2 minutes
 make benchmark EXPERIMENT=performance      # about 3 minutes
 make benchmark EXPERIMENT=summarization    # about 45 minutes
 make benchmark EXPERIMENT=generation       # about 3.5 hours
+make benchmark EXPERIMENT=ensemble_summarization  # about 40 minutes
+make benchmark EXPERIMENT=ensemble_generation     # about 3.3 hours
 
 docker compose cp app:/app/benchmarks/results benchmarks/
 ```

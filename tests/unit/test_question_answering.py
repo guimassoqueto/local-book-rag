@@ -1,5 +1,6 @@
 import json
 import logging
+from time import perf_counter
 
 import anthropic
 import openai
@@ -16,7 +17,7 @@ from app.errors import (
 from app.generation.base import FINISHED_BY_LENGTH, Attempt, AttemptFailed, FailureReason, TextDelta
 from app.generation.choices import ModelChoices
 from app.generation.factory import CloudSetup, create_cloud_providers
-from app.generation.prompts import NO_EVIDENCE_MARKER
+from app.generation.prompts import NO_EVIDENCE_MARKER, format_passage, question_answering_messages
 from app.generation.question_answering import NOTHING_RETRIEVED, Answer, QuestionAnsweringService, _MarkerFilter
 from app.retrieval.base import Passage, RetrievalFilters
 from app.retrieval.pipeline import RetrievalResult
@@ -556,6 +557,8 @@ def test_a_reply_without_text_is_no_answer_and_moves_on(settings):
     [attempt] = answer.attempts
     assert attempt.reason == FailureReason.NO_ANSWER
     assert attempt.detail.startswith("The model finished without an answer")
+    # A single model's attempt keeps no tokens, as before the ensemble (specs/013-llm-ensemble, FR-033).
+    assert (attempt.prompt_tokens, attempt.completion_tokens) == (None, None)
 
 
 def test_a_reply_cut_off_with_text_and_an_abstention_are_answers(settings):
@@ -1008,3 +1011,147 @@ def test_three_providers_failing_leave_the_answer_to_the_local_model_listing_the
         ("gpt-a", "openai"),
     ]
     assert (answer.model, answer.text) == ("gpt-oss:20b", LOCAL_ANSWER)
+
+
+# The public steps, which the ensemble runs too (specs/013-llm-ensemble, research.md R13)
+
+
+def drain(generator):
+    """Everything a generator yields, and what it returns."""
+    yielded = []
+    while True:
+        try:
+            yielded.append(next(generator))
+        except StopIteration as stop:
+            return yielded, stop.value
+
+
+def test_search_is_the_one_a_question_runs(settings):
+    qa = service(settings, FakeLLM(["Answer [1]."]))
+
+    result = qa.search("What is opportunity cost?", RetrievalFilters())
+
+    assert [passage.chunk.text for passage in result.passages] == list(PASSAGE)
+    assert qa._retrieval.calls == [("What is opportunity cost?", RetrievalFilters(), None)]
+
+
+def test_fit_passages_keeps_for_a_questions_frame_what_an_answer_keeps_and_fewer_with_a_reserve(settings):
+    words = " ".join(["word"] * 500)
+    found = (words, words, words, words, words)
+    llm = FakeLLM(["Answer [1]."], context_size=3000)
+    qa = service(settings, llm, found)
+    frame = question_answering_messages("What is opportunity cost?", [], None)
+    candidates = tuple(passages(*found))
+    one = llm.count_tokens(format_passage(1, candidates[0].chunk))
+
+    kept = qa.fit_passages(llm, candidates, frame)
+    fewer = qa.fit_passages(llm, candidates, frame, reserve=one)
+
+    assert kept == list(ask(settings, FakeLLM(["Answer [1]."], context_size=3000), found=found).passages)
+    assert len(kept) == 2
+    assert fewer == kept[:1]
+
+
+def test_the_budget_is_the_window_less_the_margin_and_the_replys_limit(settings):
+    llm = FakeLLM(["Answer [1]."], context_size=3000)
+
+    budget = service(settings, llm).budget(llm)
+
+    margin = settings.generation.context.safety_margin
+    assert budget == int(3000 * (1 - margin)) - settings.generation.question_answering.max_tokens
+
+
+def test_parameters_are_the_question_answering_tasks(settings):
+    parameters = service(settings, FakeLLM(["Answer [1]."])).parameters()
+
+    assert parameters.max_tokens == settings.generation.question_answering.max_tokens
+    assert parameters.temperature == settings.generation.question_answering.temperature
+
+
+def test_reply_stream_yields_the_filtered_text_and_returns_the_generation_and_the_reply(settings):
+    llm = FakeLLM([f"{NO_EVIDENCE_MARKER} The passages only say what it costs 【1】."])
+    qa = service(settings, llm)
+    chunks = [passage.chunk for passage in passages(*PASSAGE)]
+    messages = question_answering_messages("What is opportunity cost?", chunks, None)
+
+    deltas, (generation, reply) = drain(qa.reply_stream(llm, "What is opportunity cost?", messages, chunks))
+
+    assert all(isinstance(delta, TextDelta) for delta in deltas)
+    assert "".join(delta.text for delta in deltas).strip() == "The passages only say what it costs [1]."
+    assert reply.insufficient_evidence
+    assert [citation.number for citation in reply.citations] == [1]
+    assert generation.text.startswith(NO_EVIDENCE_MARKER)
+    assert llm.calls[0] == (messages, qa.parameters())
+
+
+def test_stream_from_yields_what_stream_yields_after_its_search(settings):
+    def models():
+        return choices(local(), cloud(fail=failure(FailureReason.RATE_LIMITED), text_before_failure="It is"))
+
+    streamed = events_of(settings, models(), model="fc-a")
+    again = models()
+    qa = service(settings, again)
+
+    rest = list(
+        qa.stream_from(streamed[0], again.sequence("fc-a", ()), "What is opportunity cost?", None, perf_counter())
+    )
+
+    assert [type(event) for event in rest] == [type(event) for event in streamed[1:]]
+    assert [event for event in rest if not isinstance(event, Answer)] == [
+        event for event in streamed[1:] if not isinstance(event, Answer)
+    ]
+    final, expected = rest[-1], streamed[-1]
+    assert (final.text, final.model, final.attempts, final.passages) == (
+        expected.text,
+        expected.model,
+        expected.attempts,
+        expected.passages,
+    )
+    assert final.retrieval is streamed[0]
+
+
+# The file the Chat tab downloads with the ensemble on (specs/013-llm-ensemble)
+
+
+def test_an_answer_downloads_with_its_question_its_sources_and_the_model_that_wrote_it(settings):
+    questions = service(settings, FakeLLM(["You give it up [1]."]), ("Opportunity cost is what you give up.",))
+    answer = questions.answer("What is  opportunity\ncost?", RetrievalFilters())
+
+    file = questions.answer_file(answer)
+
+    assert file.name == "answer_what-is-opportunity-cost.md"
+    assert file.text == (
+        f"# What is opportunity cost?\n\nYou give it up [1].\n\n## Sources\n\n- [1] {answer.citations[0].reference}"
+        "\n\n---\n\nWritten by `fake-llm`, a local model.\n"
+    )
+
+
+def test_an_answer_no_model_wrote_has_no_file(settings):
+    questions = service(settings, FakeLLM(["never used"]), ())
+
+    assert questions.answer_file(questions.answer("Why?", RetrievalFilters())) is None
+
+
+def test_an_answer_without_sources_has_no_sources_section(settings):
+    questions = service(settings, FakeLLM([f"{NO_EVIDENCE_MARKER} The passages don't say."]))
+
+    file = questions.answer_file(questions.answer("Why?", RetrievalFilters()))
+
+    assert file.text == "# Why?\n\nThe passages don't say.\n\n---\n\nWritten by `fake-llm`, a local model.\n"
+
+
+def test_a_members_file_names_its_model_after_the_question_cut_at_a_word(settings):
+    questions = service(settings, FakeLLM(["You give it up [1]."]))
+    answer = questions.answer("Why " * 40 + "?", RetrievalFilters())
+
+    file = questions.answer_file(answer, note="A note.", author="gpt-6.2-sol")
+
+    assert file.name.startswith("answer_why-why-") and file.name.endswith("-why_gpt-6-2-sol.md")
+    assert len(file.name) <= 100
+    assert file.text.endswith("\n\n---\n\nA note.\n")
+
+
+def test_a_question_without_words_names_its_file_answer(settings):
+    questions = service(settings, FakeLLM(["You give it up [1]."]))
+
+    assert questions.answer_file(questions.answer("¿?", RetrievalFilters())).name == "answer.md"

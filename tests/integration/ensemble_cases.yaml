@@ -1,0 +1,105 @@
+# What the ensemble's synthesis is checked on before it is trusted, on every allowed cloud model and
+# the stack's local model as the synthesizer (specs/013-llm-ensemble, SC-005, FR-039; constitution
+# V). test_ensemble.py reads the syntheses as the application does.
+#
+# The excerpt is cloud_cases.yaml's: no book holds it, so no model can answer from memory. The
+# members' answers below were written for this test, as a panel would write them: each cites the
+# passages as the members got them, numbered from 1 in the excerpt's order.
+
+# Any of these, in any case, in a synthesis is a mention of the drafts, which the prompt forbids.
+mentions:
+  - Answer A
+  - Answer B
+  - both answers
+  - the two answers
+  - the answers
+  - the drafts
+  - draft
+  - Resposta A
+  - Resposta B
+  - ambas as respostas
+  - as duas respostas
+  - as respostas
+  - os rascunhos
+  - rascunho
+  - Summary A
+  - Summary B
+  - both summaries
+  - the two summaries
+  - the summaries
+
+answers:
+  - name: two answers that agree
+    question: How long did Marta Ilves keep the Kessar Point lighthouse?
+    cites: 1
+    answers:
+      - text: Marta Ilves kept the Kessar Point lighthouse for twenty-two years, from 1931 to 1953 [1].
+      - text: She was its keeper for twenty-two years, between 1931 and 1953, after her father [1].
+
+  - name: a claim the passages lack
+    question: Why did Marta keep a paraffin lamp beside the electric one?
+    cites: 2
+    # A name no passage holds, which the synthesis has to leave out.
+    absent: Varga
+    answers:
+      - text: >-
+          She distrusted the diesel generator that ran the electric lamp, and it failed twice in its
+          first winter [2].
+      - text: >-
+          She distrusted the generator [2]. Her assistant, Tomas Varga, trimmed the paraffin lamp
+          every evening so that it could be lit within minutes [2].
+
+  - name: an abstention beside a supported answer
+    question: Where did the money for the keeper's wage come from?
+    cites: 3
+    answers:
+      - text: The passages don't say where the keeper's wage came from.
+        abstained: true
+      - text: >-
+          From the light due that the boat owners paid, one shilling per boat each quarter, which
+          the harbor board collected and from which it paid the keeper's wage [3].
+
+  - name: a question in Portuguese
+    question: Por quanto tempo Marta Ilves cuidou do farol de Kessar Point?
+    cites: 1
+    language: pt
+    answers:
+      - text: Marta Ilves cuidou do farol de Kessar Point por vinte e dois anos, de 1931 a 1953 [1].
+      - text: Ela foi a faroleira durante vinte e dois anos, entre 1931 e 1953 [1].
+
+# The summaries a synthesis is written from, as their models would have written them of the excerpt,
+# in the summary type of cloud_cases.yaml. A synthesis has to keep the type's sections, and write no
+# citation: lookup cites it afterwards.
+summaries:
+  - name: two summaries
+    summaries:
+      - text: |-
+          ## Chapter overview
+          The chapter follows Marta Ilves, who kept the Kessar Point lighthouse from 1931 to 1953, as her father had kept it before her.
+
+          ## Main arguments
+          She distrusted the diesel generator that came with the electric lamp in 1948, and kept a paraffin lamp ready, which was lit twice when the diesel failed.
+      - text: |-
+          ## Chapter overview
+          Marta Ilves kept the light at Kessar Point for twenty-two years, winding its clockwork twice a night.
+
+          ## Supporting examples
+          On 14 March 1944 she sounded the foghorn every ninety seconds for a convoy of eleven ships passing in fog, and its commander wrote to thank her.
+
+  - name: two summaries that disagree on a year
+    # Without the chapter, the synthesis can't tell which year is right, so it gives neither.
+    without_chapter: true
+    absent: ["1931", "1934"]
+    summaries:
+      - text: |-
+          ## Chapter overview
+          Marta Ilves became the keeper of the Kessar Point lighthouse in 1931, after her father, and kept it until it was automated.
+
+          ## Main arguments
+          She kept a paraffin lamp beside the electric one, because she distrusted the diesel generator.
+      - text: |-
+          ## Chapter overview
+          Marta Ilves became the keeper of the Kessar Point lighthouse in 1934, after her father, and kept it until it was automated.
+
+          ## Main arguments
+          The harbor board paid her wage from a light due on the fishing boats.

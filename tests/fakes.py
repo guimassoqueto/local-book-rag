@@ -3,6 +3,7 @@
 import hashlib
 import math
 import re
+import time
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -185,6 +186,9 @@ class FakeLLM:
         cloud: report stats as a cloud provider does, without loading or prompt processing.
         reported_model: the model its stats name, if not `model`, as a provider may report a
             dated version of the name it was asked for.
+        delay: seconds each call waits before it replies or fails, as a slow model would. `started`
+            and `ended` record when each call began and finished, for the ensemble's tests of
+            members asked at the same time (specs/013-llm-ensemble, research.md R3).
     """
 
     def __init__(
@@ -205,7 +209,11 @@ class FakeLLM:
         text_before_failure="",
         cloud=False,
         reported_model=None,
+        delay=0.0,
     ):
+        self.delay = delay
+        self.started = []
+        self.ended = []
         self.replies = list(replies or [])
         self.respond = respond
         self.window = context_size
@@ -232,8 +240,10 @@ class FakeLLM:
     def stream(self, messages, parameters):
         if self._fails_now():
             self.calls.append((list(messages), parameters))
+            self._wait()
             for word in self.text_before_failure.split():
                 yield TextDelta(word + " ")
+            self.ended.append(time.perf_counter())
             raise self.fail
         generation = self.generate(messages, parameters)
         for word in generation.text.split(" "):
@@ -243,7 +253,9 @@ class FakeLLM:
     def generate(self, messages, parameters):
         failing = self._fails_now()
         self.calls.append((list(messages), parameters))
+        self._wait()
         if failing:
+            self.ended.append(time.perf_counter())
             raise self.fail
         if self.respond is not None:
             reply = self.respond(messages, parameters)
@@ -254,10 +266,16 @@ class FakeLLM:
         else:
             reason = self.finish_reasons.pop(0) if self.finish_reasons else "stop"
         stats = make_stats(finish_reason=reason, model=self.reported_model or self.model, cloud=self.cloud)
+        self.ended.append(time.perf_counter())
         return Generation(reply, self.thinking, stats, thinking_summarized=self.thinking_summarized)
 
     def _fails_now(self):
         return self.fail is not None and len(self.calls) >= self.fail_after_calls
+
+    def _wait(self):
+        self.started.append(time.perf_counter())
+        if self.delay:
+            time.sleep(self.delay)
 
 
 class FakeCloud:

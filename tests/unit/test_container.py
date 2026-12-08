@@ -133,3 +133,91 @@ def test_build_container_reads_the_processs_environment(settings, tmp_path, clie
 
     assert container.models.has_cloud()
     assert client.calls == 0
+
+
+# The ensemble (specs/013-llm-ensemble, research.md R1)
+
+
+def ensemble_environ(settings, **changes):
+    """Anthropic offering claude-a and claude-b, and the ensemble on, both answering and the local model
+    synthesizing, unless changed."""
+    environ = {
+        **BOTH,
+        "ENSEMBLE_ENABLED": "true",
+        "ENSEMBLE_MEMBERS": "claude-a,claude-b",
+        "ENSEMBLE_SYNTHESIZER": settings.llm.model,
+    }
+    environ.update(changes)
+    return environ
+
+
+def test_assemble_reads_the_ensembles_settings_from_its_environment(settings, tmp_path, client):
+    container = assemble(settings, EnvironmentSettings(data_dir=tmp_path), environ=ensemble_environ(settings))
+
+    assert container.panels.enabled
+    assert container.panels.defaults() == (("claude-a", "claude-b"), settings.llm.model)
+    assert client.calls == 0
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"ENSEMBLE_ENABLED": "yes"}, "ENSEMBLE_ENABLED is 'yes': it takes true or false."),
+        (
+            {"ENSEMBLE_SYNTHESIZER": "claude-a,claude-b"},
+            "ENSEMBLE_SYNTHESIZER names more than one model, claude-a and claude-b; it takes one. Offered: {offered}.",
+        ),
+        (
+            {"ENSEMBLE_MEMBERS": "claude-a"},
+            "ENSEMBLE_MEMBERS names one model, and a panel needs two or more. Offered: {offered}.",
+        ),
+        (
+            {"ENSEMBLE_SYNTHESIZER": "claude-b"},
+            "ENSEMBLE_SYNTHESIZER names claude-b, which ENSEMBLE_MEMBERS names too: "
+            "the synthesizer has to be outside the panel. Offered: {offered}.",
+        ),
+    ],
+)
+def test_a_fault_in_the_ensembles_settings_stops_it_with_its_message(settings, tmp_path, client, changes, message):
+    offered = f"{settings.llm.model} (local), claude-a (Anthropic), claude-b (Anthropic)"
+
+    with pytest.raises(ConfigurationError) as stopped:
+        assemble(settings, EnvironmentSettings(data_dir=tmp_path), environ=ensemble_environ(settings, **changes))
+
+    assert str(stopped.value) == message.format(offered=offered)
+    assert client.calls == 0
+
+
+def test_a_member_whose_provider_has_one_setting_is_refused_after_the_warning_that_says_why(
+    settings, tmp_path, client, logs_dir
+):
+    environ = ensemble_environ(settings, ANTHROPIC_API_KEY="")
+
+    with pytest.raises(ConfigurationError) as stopped:
+        assemble(settings, EnvironmentSettings(data_dir=tmp_path), environ=environ)
+
+    assert str(stopped.value) == (
+        f"ENSEMBLE_MEMBERS names claude-a, which isn't offered. Offered: {settings.llm.model} (local)."
+    )
+    logged = (logs_dir / "app.jsonl").read_text(encoding="utf-8")
+    assert "cloud provider not offered" in logged
+
+
+def test_without_an_environment_as_a_benchmark_builds_it_the_ensemble_is_off(settings, tmp_path, client):
+    container = assemble(settings, EnvironmentSettings(data_dir=tmp_path))
+
+    assert not container.panels.enabled
+    assert container.panels.defaults() is None
+
+
+def test_with_the_flag_off_the_ensemble_is_off_and_everything_else_is_built_as_today(settings, tmp_path, client):
+    off = ensemble_environ(settings, ENSEMBLE_ENABLED="false", ENSEMBLE_MEMBERS="nonsense", ENSEMBLE_SYNTHESIZER="")
+
+    container = assemble(settings, EnvironmentSettings(data_dir=tmp_path), environ=off)
+    today = assemble(settings, EnvironmentSettings(data_dir=tmp_path / "today"), environ=BOTH)
+
+    assert not container.panels.enabled
+    assert container.models.offered() == today.models.offered()
+    assert container.questions._models is container.models
+    assert container.summaries._models is container.models
+    assert client.calls == 0
