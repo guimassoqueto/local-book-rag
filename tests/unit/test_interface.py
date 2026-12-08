@@ -1,19 +1,24 @@
 import dataclasses
 import json
+import re
 import threading
 import time
 
 import gradio as gr
 import pytest
 
-from app.config.settings import EnvironmentSettings
+from app.config.settings import EnsembleSettings, EnvironmentSettings
 from app.container import Container
 from app.errors import BookNotFoundError, ModelFailedError, ServiceUnavailableError
-from app.generation.base import Attempt, FailureReason, Generation, Message
+from app.generation.base import FINISHED_BY_LENGTH, Attempt, FailureReason, Generation, Message
 from app.generation.choices import ModelChoices
 from app.generation.citations import citation_for
+from app.generation.ensemble import EnsembleOutcome, MemberOutcome, create_panel_choices
+from app.generation.ensemble_answers import EnsembleAnswer, EnsembleAnswering
+from app.generation.ensemble_summaries import EnsembleSummarizer, EnsembleSummary, MemberSummary
 from app.generation.factory import CloudSetup
-from app.generation.question_answering import Answer, QuestionAnsweringService
+from app.generation.prompts import NO_EVIDENCE_MARKER
+from app.generation.question_answering import NOTHING_RETRIEVED, Answer, QuestionAnsweringService
 from app.generation.summarization import ChapterSummarizer, ChapterSummary
 from app.interface import formatting
 from app.interface.common import follow, reports_errors
@@ -1123,6 +1128,18 @@ def test_the_summaries_kept_by_a_rebuild_are_said_with_their_references_caveat()
     assert formatting.kept_summaries_notice(ReindexReport(2, "c", "m", 1, 3, (), (), 1, ())) == ""
 
 
+def test_the_kept_summaries_name_the_ensemble_when_the_report_says_one_was_synthesized():
+    synthesized = "book_001, chapter_05_standard (synthesized by fc-c, FakeCloud, from fc-a and fc-b)"
+    report = ReindexReport(2, "c", "m", 1, 3, (), (), 1, (), (KEPT, synthesized), summaries_synthesized=True)
+
+    assert formatting.kept_summaries_notice(report).startswith(
+        "Kept as they were, written by a cloud model or synthesized by the ensemble: "
+    )
+    # The wording follows the report, not the text of its lines (Principle IV).
+    unsaid = ReindexReport(2, "c", "m", 1, 3, (), (), 1, (), (synthesized,))
+    assert formatting.kept_summaries_notice(unsaid).startswith("Kept as they were, written by a cloud model: ")
+
+
 def test_the_library_tab_tells_of_the_summaries_kept(interface, library, tmp_path, monkeypatch):
     book = library.add(tmp_path)
     library.summarizer.save(library.summarizer.summarize(book.book_id, 1, "brief"))
@@ -1488,3 +1505,947 @@ def test_geminis_reasoning_is_labeled_a_summary_or_said_missing(settings):
     assert formatting.reasoning_label(gemini_answer(), models) == "A summary of the reasoning, as Google returns it"
     assert formatting.reasoning_text(gemini_answer(), models) == "It weighs the passages."
     assert formatting.reasoning_text(gemini_answer(thinking=""), models) == "None came back."
+
+
+# The ensemble in the Chat and Research tabs (specs/013-llm-ensemble, contracts/interface.md)
+
+RESTS = "Alpha says the dog rests [1]."
+JUMPS = "Beta says the dog jumps [1]."
+SYNTHESIS = "The dog jumps, then rests [1]."
+MEMBERS_PROMPT_LABEL = "The members' prompt, as sent to each"
+
+
+def fake_cloud(name, replies=None, **options):
+    replies = list(replies or [f"{name} answers about the dog [1]."])
+    return FakeLLM(replies, model=name, provider="fakecloud", cloud=True, **options)
+
+
+def fake_rate_limit(name):
+    return ModelFailedError(name, "fakecloud", FailureReason.RATE_LIMITED, label="FakeCloud")
+
+
+def ensemble_interface(library, scripted=None, local=None):
+    """The whole interface with the ensemble on: the local model, and FakeCloud offering fc-a and
+    fc-b, the default panel, and fc-c, the default synthesizer, each scripted unless given. Returns it
+    with the models, by name."""
+    llms = {
+        "fc-a": fake_cloud("fc-a", [RESTS]),
+        "fc-b": fake_cloud("fc-b", [JUMPS]),
+        "fc-c": fake_cloud("fc-c", [SYNTHESIS]),
+    }
+    llms.update(scripted or {})
+    local = local or FakeLLM(["An answer about the dog [1]."])
+    provider = FakeCloud(models=llms)
+    models = ModelChoices(local, CloudSetup(((provider, tuple(llms)),), (), {"fakecloud": "FakeCloud"}))
+    panels = create_panel_choices(models, EnsembleSettings(True, ("fc-a", "fc-b"), "fc-c"))
+    questions = QuestionAnsweringService(library.settings, library.retrieval, models)
+    summarizer = ChapterSummarizer(
+        library.settings, models, library.catalog, library.processed, library.summary_documents, library.retrieval
+    )
+    container = Container(
+        settings=library.settings,
+        environment=EnvironmentSettings(),
+        runtime=library.runtime,
+        health=HealthService(
+            library.settings, library.runtime, library.server, library.indexes, models=models, panels=panels
+        ),
+        indexes=library.indexes,
+        books=library.books,
+        library=library.library,
+        resets=library.resets,
+        retrieval=library.retrieval,
+        questions=questions,
+        summaries=summarizer,
+        models=models,
+        panels=panels,
+        ensemble_answers=EnsembleAnswering(library.settings, questions, panels),
+        ensemble_summaries=EnsembleSummarizer(library.settings, summarizer, panels),
+    )
+    return build_interface(container), {**llms, "local": local}
+
+
+def handler_named(interface, name):
+    """The first event handler of that name: the Chat tab's, of those both tabs have."""
+    return next(fn.fn for fn in interface.fns.values() if handler_name(fn) == name)
+
+
+def labelled(interface, kind, label):
+    return [block for block in interface.blocks.values() if isinstance(block, kind) and block.label == label]
+
+
+def ask_ensemble(interface, members=("fc-a", "fc-b"), synthesizer="fc-c"):
+    ask = handler(interface, "ask")
+    return list(
+        ask(
+            "Where is the dog?",
+            [],
+            formatting.ALL_CHAPTERS,
+            "Same as the question",
+            "<ensemble>",
+            [],
+            list(members),
+            synthesizer,
+        )
+    )
+
+
+def file_of(update):
+    """The final answer's file in an update: its name, its text and its download button."""
+    return update[5:8]
+
+
+def places_of(update):
+    """Each member's place in an update, in the panel's order: its accordion, its box, its file's
+    name and text, and its download button."""
+    rest = update[8:]
+    return [rest[index : index + 5] for index in range(0, len(rest), 5)]
+
+
+def boxes_of(update):
+    return [place[1] for place in places_of(update)]
+
+
+def box_texts(updates, index):
+    """What a member's box read, update after update, leaving out the updates that left it alone."""
+    return [boxes_of(update)[index] for update in updates if isinstance(boxes_of(update)[index], str)]
+
+
+def statuses(updates):
+    return [update[0] for update in updates if isinstance(update[0], str)]
+
+
+def test_with_the_ensemble_off_the_tabs_and_the_ask_endpoint_are_as_before(cloud_interface):
+    [dropdown, *_] = model_dropdowns(cloud_interface)
+    [ask] = [fn for fn in cloud_interface.fns.values() if fn.api_name == "ask"]
+
+    assert ("Ensemble", "<ensemble>") not in dropdown.choices
+    assert not labelled(cloud_interface, gr.Dropdown, "Panel") and not labelled(
+        cloud_interface, gr.Dropdown, "Synthesizer"
+    )
+    assert not labelled(cloud_interface, gr.Accordion, MEMBERS_PROMPT_LABEL)
+    assert [component.label for component in ask.inputs] == [
+        "Question",
+        "Books",
+        "Chapter",
+        "Answer in",
+        "Model",
+        "If it fails, then",
+    ]
+    assert len(ask.outputs) == 5
+
+
+def test_with_the_ensemble_on_it_ends_the_model_choice_and_the_local_model_is_still_picked(library):
+    interface, _ = ensemble_interface(library)
+    [dropdown, *_] = model_dropdowns(interface)
+    [ask] = [fn for fn in interface.fns.values() if fn.api_name == "ask"]
+
+    assert dropdown.choices == [
+        ("fake-llm · local", "fake-llm"),
+        ("fc-a · FakeCloud", "fc-a"),
+        ("fc-b · FakeCloud", "fc-b"),
+        ("fc-c · FakeCloud", "fc-c"),
+        ("Ensemble", "<ensemble>"),
+    ]
+    assert dropdown.value == "fake-llm"
+    assert [component.label for component in ask.inputs][-2:] == ["Panel", "Synthesizer"]
+    assert len(ask.outputs) == 5 + 3 + 5 * 4
+    assert labelled(interface, gr.Accordion, MEMBERS_PROMPT_LABEL)
+
+
+def test_picking_the_ensemble_hides_the_fallbacks_and_shows_its_panel_its_synthesizer_and_the_notice(library):
+    interface, _ = ensemble_interface(library)
+    [panel, *_] = labelled(interface, gr.Dropdown, "Panel")
+    [synthesizer, *_] = labelled(interface, gr.Dropdown, "Synthesizer")
+
+    fallbacks, notice, shown_panel, shown_synthesizer = handler_named(interface, "on_model_pick")(
+        "<ensemble>", ["fc-a", "fc-b"], "fc-c"
+    )
+    back = handler_named(interface, "on_model_pick")("fake-llm", ["fc-a", "fc-b"], "fc-c")
+
+    assert (panel.value, synthesizer.value) == (["fc-a", "fc-b"], "fc-c")
+    assert not panel.visible and not synthesizer.visible
+    assert synthesizer.choices == [("fake-llm · local", "fake-llm"), ("fc-c · FakeCloud", "fc-c")]
+    assert not fallbacks.visible
+    assert shown_panel.visible and shown_synthesizer.visible
+    assert notice.visible
+    assert notice.value == (
+        "The question and the passages found go to FakeCloud: fc-a and fc-b, which answer it each on their own. "
+        "Their answers, with the question and the passages, then go to FakeCloud: fc-c, which writes the final "
+        "answer. If a member fails, the final answer is written from the others'. If every member fails, fake-llm "
+        "answers alone, locally. If fc-c fails, you get the members' answers, without a final one."
+    )
+    assert not back[2].visible and not back[3].visible and not back[1].visible
+
+
+def test_a_change_updates_the_notice_and_a_refused_choice_is_refused_when_asked(library, tmp_path):
+    library.add(tmp_path)
+    interface, llms = ensemble_interface(library)
+
+    synthesizer, notice = handler_named(interface, "on_members_pick")("<ensemble>", ["fc-a", "fc-b", "fc-c"], "fc-c")
+    changed = handler_named(interface, "on_synthesizer_pick")("<ensemble>", ["fc-a", "fc-b", "fc-c"], "fake-llm")
+    refused = handler_named(interface, "on_members_pick")("<ensemble>", ["fc-a"], "fc-c")[1]
+
+    assert (synthesizer.value, synthesizer.choices) == (None, [("fake-llm · local", "fake-llm")])
+    assert notice.value.startswith("Name the model that writes the final answer. Offered: fake-llm (local), ")
+    assert "then go to fake-llm, locally, which writes the final answer." in changed.value
+    assert refused.value.startswith("A panel needs two or more models. Offered: ")
+    with pytest.raises(gr.Error, match="A panel needs two or more models"):
+        ask_ensemble(interface, members=["fc-a"])
+    assert all(llm.calls == [] for llm in llms.values())
+
+
+def test_each_member_writes_into_its_own_box_then_ends_with_its_sources_and_numbers(library, tmp_path):
+    library.add(tmp_path)
+    interface, _ = ensemble_interface(library)
+
+    updates = ask_ensemble(interface)
+
+    found = next(index for index, update in enumerate(updates) if str(update[0]).startswith("Found"))
+    assert updates[found][0].endswith(" passages. Asking fc-a (FakeCloud) and fc-b (FakeCloud)…")
+    first, second, *_ = places_of(updates[found])
+    assert (first[0].label, first[0].visible, first[0].open, first[1]) == (
+        "fc-a · FakeCloud: writing…",
+        True,
+        False,
+        "Writing…",
+    )
+    assert (second[0].label, second[0].visible, second[1]) == ("fc-b · FakeCloud: writing…", True, "Writing…")
+    texts = box_texts(updates[found + 1 :], 0)
+    assert texts[0] == "Alpha "
+    assert texts[-1].startswith(f"{RESTS}\n\n- **[1]**")
+    assert re.search(r"\n\n\d+\.\d s · 100 tokens read, 20 generated$", texts[-1])
+
+
+def test_with_no_passage_that_fits_no_member_ever_shows_as_writing(library, tmp_path):
+    # The synthesizer's window holds no passage, so none fits for anyone, and no member is asked
+    # (Edge Cases): its accordion never shows, not even for a moment.
+    library.add(tmp_path)
+    interface, llms = ensemble_interface(library, {"fc-c": fake_cloud("fc-c", [SYNTHESIS], context_size=10)})
+
+    updates = ask_ensemble(interface)
+
+    assert not any(
+        isinstance(place[0], gr.Accordion) and place[0].visible for update in updates for place in places_of(update)
+    )
+    assert not any("Asking" in status for status in statuses(updates))
+    assert updates[-1][1] == NOTHING_RETRIEVED
+    assert all(llm.calls == [] for llm in llms.values())
+
+
+def test_a_members_box_says_when_it_found_nothing_or_stopped_at_its_limit(library, tmp_path):
+    library.add(tmp_path)
+    scripted = {
+        "fc-a": fake_cloud("fc-a", [f"{NO_EVIDENCE_MARKER} The passages don't say where."]),
+        "fc-b": fake_cloud("fc-b", ["The dog is in the"], finish_reasons=["length"]),
+    }
+    interface, _ = ensemble_interface(library, scripted)
+
+    updates = ask_ensemble(interface)
+
+    assert re.fullmatch(
+        r"The passages don't say where\.\n\nFound no answer in the passages\.\n\n"
+        r"\d+\.\d s · 100 tokens read, 20 generated",
+        box_texts(updates, 0)[-1],
+    )
+    assert box_texts(updates, 1)[-1].startswith("The dog is in the\n\n⚠️ Stopped at its token limit.")
+
+
+def test_an_abstaining_members_box_warns_of_the_sources_it_invented(library, tmp_path):
+    library.add(tmp_path)
+    scripted = {"fc-a": fake_cloud("fc-a", [f"{NO_EVIDENCE_MARKER} They only say it is a dog [1][7]."])}
+    interface, _ = ensemble_interface(library, scripted)
+
+    box = box_texts(ask_ensemble(interface), 0)[-1]
+
+    # As an answer's sources warn, and as `ask` prints it (FR-015, Edge Cases).
+    assert "Found no answer in the passages.\n\n- **[1]**" in box
+    assert "\n\n⚠️ The model cited sources that don't exist: 7.\n\n" in box
+
+
+def test_a_failed_members_text_is_withdrawn_and_the_failure_said(library, tmp_path):
+    library.add(tmp_path)
+    failing = fake_cloud("fc-a", fail=fake_rate_limit("fc-a"), text_before_failure="Half an")
+    interface, _ = ensemble_interface(library, {"fc-a": failing, "fc-b": fake_cloud("fc-b", [JUMPS], delay=0.3)})
+
+    updates = ask_ensemble(interface)
+
+    assert "Half an " in box_texts(updates, 0)
+    assert re.fullmatch(r"⚠️ Failed after \d+\.\d s: it limited the rate\.", box_texts(updates, 0)[-1])
+    assert "⚠️ fc-a (FakeCloud) failed: it limited the rate. Waiting for fc-b (FakeCloud)…" in statuses(updates)
+    status = statuses(updates)[-1]
+    assert status.startswith("Synthesized by fc-c (FakeCloud) from 1 answer in **")
+    assert status.endswith("\n\n⚠️ fc-a (FakeCloud) failed: it limited the rate.")
+
+
+def test_a_synthesis_streams_into_the_main_box_with_its_sources(library, tmp_path):
+    library.add(tmp_path)
+    interface, _ = ensemble_interface(library, {"fc-b": fake_cloud("fc-b", [JUMPS], delay=0.2)})
+
+    updates = ask_ensemble(interface)
+
+    assert (
+        "fc-a (FakeCloud) answered in " in statuses(updates)[2]
+        and "Waiting for fc-b (FakeCloud)…" in statuses(updates)[2]
+    )
+    assert "fc-c (FakeCloud) is writing the final answer from 2 answers…" in statuses(updates)
+    status, text, sources, passages, full, *_ = updates[-1]
+    assert re.match(r"Synthesized by fc-c \(FakeCloud\) from 2 answers in \*\*\d+\.\d s\*\* · 20 tokens at", status)
+    assert text == SYNTHESIS
+    assert "**[1]**" in sources and ">" in passages
+    assert isinstance(full, EnsembleAnswer)
+    assert all(part == gr.skip() for place in places_of(updates[-1]) for part in place)
+    shown = " ".join(statuses(updates) + box_texts(updates, 0) + box_texts(updates, 1)).casefold()
+    assert not any(word in shown for word in ("score", "rank", "best", "winner"))
+
+
+def test_a_synthesis_at_its_limit_is_shown_with_a_warning(library, tmp_path):
+    library.add(tmp_path)
+    interface, _ = ensemble_interface(
+        library, {"fc-c": fake_cloud("fc-c", ["The dog jumps"], finish_reasons=["length"])}
+    )
+
+    status, text, *_ = ask_ensemble(interface)[-1]
+
+    assert text == "The dog jumps"
+    assert status.endswith(
+        "\n\n⚠️ The final answer stopped at its token limit: raise max_tokens in config/generation.yaml."
+    )
+
+
+def test_when_every_member_found_nothing_the_synthesizer_isnt_asked(library, tmp_path):
+    library.add(tmp_path)
+    scripted = {
+        "fc-a": fake_cloud("fc-a", [f"{NO_EVIDENCE_MARKER} Nothing."]),
+        "fc-b": fake_cloud("fc-b", [f"{NO_EVIDENCE_MARKER} Nothing either."]),
+    }
+    interface, llms = ensemble_interface(library, scripted)
+
+    status, text, sources, *_ = ask_ensemble(interface)[-1]
+
+    assert text == "No member of the panel found the answer in the passages."
+    assert status.startswith("No member found the answer in the passages, so fc-c (FakeCloud) wasn't asked. In **")
+    assert sources == "No member of the panel found an answer in the selected books."
+    assert llms["fc-c"].calls == []
+
+
+def test_when_every_member_fails_the_local_model_answers_alone(library, tmp_path):
+    library.add(tmp_path)
+    scripted = {
+        "fc-a": fake_cloud("fc-a", fail=fake_rate_limit("fc-a")),
+        "fc-b": fake_cloud("fc-b", fail=fake_rate_limit("fc-b")),
+    }
+    interface, _ = ensemble_interface(library, scripted)
+
+    updates = ask_ensemble(interface)
+
+    assert "⚠️ Every member failed. fake-llm is answering alone, locally…" in statuses(updates)
+    status, text, *_ = updates[-1]
+    assert text == "An answer about the dog [1]."
+    assert status.startswith("Answered by fake-llm (local) in **")
+    assert status.endswith(
+        "\n\n⚠️ fc-a (FakeCloud) failed: it limited the rate.\n\n⚠️ fc-b (FakeCloud) failed: it limited the rate."
+    )
+
+
+def test_when_the_synthesizer_fails_the_members_answers_stand_without_a_final_one(library, tmp_path):
+    library.add(tmp_path)
+    failing = fake_cloud("fc-c", fail=fake_rate_limit("fc-c"), text_before_failure="The dog")
+    interface, _ = ensemble_interface(library, {"fc-c": failing})
+
+    updates = ask_ensemble(interface)
+
+    status, text, sources, *_ = updates[-1]
+    assert text == ""
+    assert status == (
+        "⚠️ fc-c (FakeCloud) failed: it limited the rate. The members' answers are below; no final answer was written."
+    )
+    assert box_texts(updates, 0)[-1].startswith(RESTS)
+
+
+def test_a_failed_member_is_in_the_last_status_whatever_the_outcome(library, tmp_path):
+    library.add(tmp_path)
+    abstained = {
+        "fc-a": fake_cloud("fc-a", [f"{NO_EVIDENCE_MARKER} Nothing."]),
+        "fc-b": fake_cloud("fc-b", fail=fake_rate_limit("fc-b")),
+    }
+    failed = {
+        "fc-a": fake_cloud("fc-a", fail=fake_rate_limit("fc-a")),
+        "fc-c": fake_cloud("fc-c", fail=fake_rate_limit("fc-c")),
+    }
+
+    for scripted, first in (
+        (abstained, "No member found the answer in the passages, so fc-c (FakeCloud) wasn't asked."),
+        (failed, "⚠️ fc-c (FakeCloud) failed: it limited the rate. The members' answers are below;"),
+    ):
+        interface, _ = ensemble_interface(library, scripted)
+        status, *_ = ask_ensemble(interface)[-1]
+
+        # Said in the status that stays, as the other outcomes and the Summarization report say it (FR-023).
+        assert status.startswith(first)
+        member = "fc-b" if scripted is abstained else "fc-a"
+        assert status.endswith(f"\n\n⚠️ {member} (FakeCloud) failed: it limited the rate.")
+
+
+def test_when_nothing_fits_the_answer_names_the_synthesizer_and_no_box_shows(library, tmp_path):
+    library.add(tmp_path)
+    interface, llms = ensemble_interface(library, {"fc-c": fake_cloud("fc-c", context_size=2000)})
+
+    last = ask_ensemble(interface)[-1]
+    status, text, sources, passages, full, *_ = last
+
+    assert text == "The selected sources hold no passage that could answer this question."
+    assert status.startswith("Answered in **")
+    assert full.final.model == "fc-c"
+    assert all(not place[0].visible for place in places_of(last))
+    assert not file_of(last)[2].interactive
+    assert all(llm.calls == [] for llm in llms.values())
+    # The Research tab says no model was asked, rather than naming the synthesizer as the one (FR-026).
+    run, *_ = research(interface, full)
+    assert "| LLM | none: no passage fitted, so no model was asked |" in run
+
+
+def test_a_synthesis_that_abstains_is_shown_as_one_and_the_members_boxes_stay(library, tmp_path):
+    library.add(tmp_path)
+    abstaining = fake_cloud("fc-c", [f"{NO_EVIDENCE_MARKER} The source doesn't contain enough information."])
+    interface, _ = ensemble_interface(library, {"fc-c": abstaining})
+
+    updates = ask_ensemble(interface)
+
+    _, text, sources, *_ = updates[-1]
+    assert text == "The source doesn't contain enough information."
+    assert "found no answer" in sources
+    assert box_texts(updates, 0)[-1].startswith(RESTS)
+    assert box_texts(updates, 1)[-1].startswith(JUMPS)
+
+
+def last_place(updates, index):
+    """A member's place as the last update that titled its accordion left it."""
+    shown = [
+        places_of(update)[index]
+        for update in updates
+        if isinstance(places_of(update)[index][0], gr.Accordion) and places_of(update)[index][0].label
+    ]
+    return shown[-1]
+
+
+def test_each_member_ends_in_a_closed_accordion_named_for_its_model_offering_its_answer(library, tmp_path):
+    library.add(tmp_path)
+    interface, _ = ensemble_interface(library)
+
+    updates = ask_ensemble(interface)
+
+    for index, (model, text) in enumerate((("fc-a", RESTS), ("fc-b", JUMPS))):
+        accordion, box, name, file_text, button = last_place(updates, index)
+        assert re.fullmatch(rf"{model} · FakeCloud: answered in \d+\.\d s", accordion.label)
+        # Gradio sends only what an update was given: the accordion stays as the reader left it,
+        # closed when the request started.
+        assert "open" not in accordion.constructor_args
+        assert box.startswith(text)
+        assert (name, button.interactive) == (f"answer_where-is-the-dog_{model}.md", True)
+        assert file_text.startswith(f"# Where is the dog?\n\n{text}\n\n## Sources\n\n- [1] ")
+        assert file_text.endswith(
+            f"\n\n---\n\nWritten by `{model}`, a cloud model from FakeCloud, as a member of the ensemble's panel.\n"
+        )
+    name, file_text, button = file_of(updates[-1])
+    assert (name, button.interactive) == ("answer_where-is-the-dog.md", True)
+    assert file_text.startswith(f"# Where is the dog?\n\n{SYNTHESIS}\n\n## Sources\n\n- [1] ")
+    assert file_text.endswith(
+        "Synthesized by `fc-c`, a cloud model from FakeCloud, from answers by `fc-a` (FakeCloud) and `fc-b` "
+        "(FakeCloud).\n"
+    )
+
+
+def test_a_member_whose_reply_came_back_without_text_shows_the_tokens_it_spent(library, tmp_path):
+    library.add(tmp_path)
+    # Its whole limit spent on reasoning: its reply came back to its end, and was billed (FR-015, FR-034).
+    empty = fake_cloud("fc-a", [""], finish_reasons=[FINISHED_BY_LENGTH])
+    interface, _ = ensemble_interface(library, {"fc-a": empty})
+
+    updates = ask_ensemble(interface)
+
+    box = box_texts(updates, 0)[-1]
+    assert re.fullmatch(r"⚠️ Failed after \d+\.\d s: it gave no answer\.\n\n100 tokens read, 20 generated", box)
+    failed = "\n\n⚠️ fc-a (FakeCloud) failed: it gave no answer, after reading 100 tokens and generating 20."
+    assert statuses(updates)[-1].endswith(failed)
+    run = research(interface, updates[-1][4])[0]
+    member = r"\| Member \| `fc-a` \(FakeCloud\): failed after \d+\.\d s: it gave no answer, 100 \+ 20 tokens \|"
+    assert re.search(member, run)
+
+
+def test_a_synthesizer_whose_reply_came_back_without_text_shows_the_tokens_it_spent(library, tmp_path):
+    library.add(tmp_path)
+    interface, _ = ensemble_interface(library, {"fc-c": fake_cloud("fc-c", [""], finish_reasons=[FINISHED_BY_LENGTH])})
+
+    updates = ask_ensemble(interface)
+
+    assert updates[-1][0] == (
+        "⚠️ fc-c (FakeCloud) failed: it gave no answer, after reading 100 tokens and generating 20. "
+        "The members' answers are below; no final answer was written."
+    )
+    run = research(interface, updates[-1][4])[0]
+    assert "| LLM | `fc-c` (FakeCloud) failed: it gave no answer, 100 + 20 tokens |" in run
+
+
+def test_a_failures_tokens_are_said_only_when_its_reply_was_counted():
+    # A local model's reply that came back without text is counted too, as its answer's tokens are (FR-015).
+    models = ModelChoices.local_only(FakeLLM(model="local-model"))
+    counted = Attempt("local-model", "ollama", FailureReason.NO_ANSWER, prompt_tokens=3401, completion_tokens=802)
+    broken = Attempt("local-model", "ollama", FailureReason.UNREACHABLE)
+
+    line = "local-model (local) failed: it gave no answer, after reading 3,401 tokens and generating 802."
+    assert formatting.answer_attempt_line(counted, models) == line
+    assert formatting.answer_attempt_line(counted, models, separators=False) == line.replace("3,401", "3401")
+    assert formatting.answer_attempt_line(broken, models) == "local-model (local) failed: it can't be reached."
+
+
+def test_a_failed_member_is_titled_as_failed_and_offers_nothing(library, tmp_path):
+    library.add(tmp_path)
+    interface, _ = ensemble_interface(library, {"fc-a": fake_cloud("fc-a", fail=fake_rate_limit("fc-a"))})
+
+    updates = ask_ensemble(interface)
+
+    accordion, box, name, file_text, button = last_place(updates, 0)
+    assert accordion.label == "⚠️ fc-a · FakeCloud: failed"
+    assert re.fullmatch(r"⚠️ Failed after \d+\.\d s: it limited the rate\.", box)
+    assert (name, file_text, button.interactive) == ("", "", False)
+    assert file_of(updates[-1])[2].interactive
+    assert file_of(updates[-1])[1].endswith("from answers by `fc-b` (FakeCloud).\n")
+
+
+def test_without_a_final_answer_the_members_answers_are_still_offered(library, tmp_path):
+    library.add(tmp_path)
+    failing = fake_cloud("fc-c", fail=fake_rate_limit("fc-c"))
+    abstaining = {
+        "fc-a": fake_cloud("fc-a", [f"{NO_EVIDENCE_MARKER} Nothing."]),
+        "fc-b": fake_cloud("fc-b", [f"{NO_EVIDENCE_MARKER} Nothing either."]),
+    }
+
+    for scripted, title in (({"fc-c": failing}, "answered in"), (abstaining, "found no answer")):
+        interface, _ = ensemble_interface(library, scripted)
+        updates = ask_ensemble(interface)
+
+        assert not file_of(updates[-1])[2].interactive and file_of(updates[-1])[0] == ""
+        for index in (0, 1):
+            accordion, _, name, _, button = last_place(updates, index)
+            assert title in accordion.label and button.interactive and name.endswith(f"_fc-{'ab'[index]}.md")
+
+
+def test_a_single_models_answer_is_offered_too_and_hides_the_members(library, tmp_path):
+    library.add(tmp_path)
+    interface, _ = ensemble_interface(library)
+    ask = handler(interface, "ask")
+
+    updates = list(
+        ask("Where is the dog?", [], formatting.ALL_CHAPTERS, "Same as the question", "fake-llm", [], [], None)
+    )
+
+    assert all(not place[0].visible for place in places_of(updates[0]))
+    name, file_text, button = file_of(updates[-1])
+    assert (name, button.interactive) == ("answer_where-is-the-dog.md", True)
+    assert file_text.endswith("\n\n---\n\nWritten by `fake-llm`, a local model.\n")
+
+
+def test_with_the_ensemble_off_the_chat_tab_offers_no_download(cloud_interface):
+    assert not button_labelled(cloud_interface, "Download the answer")
+
+
+def research(interface, answer):
+    return handler_named(interface, "on_any_answer")(answer)
+
+
+def test_the_research_tab_shows_the_synthesis_the_members_and_their_prompt(library, tmp_path):
+    library.add(tmp_path)
+    interface, _ = ensemble_interface(library, {"fc-b": fake_cloud("fc-b", fail=fake_rate_limit("fc-b"))})
+    answer = ask_ensemble(interface)[-1][4]
+
+    run, rows, context, thinking, members, members_shown = research(interface, answer)
+
+    assert members_shown.visible is True
+    assert "| LLM | `fc-c` (FakeCloud), from the panel's answers |" in run
+    assert re.search(r"\| Member A \| `fc-a` \(FakeCloud\): answered, \d+\.\d s, 100 \+ 20 tokens \|", run)
+    assert re.search(r"\| Member \| `fc-b` \(FakeCloud\): failed after \d+\.\d s: it limited the rate \|", run)
+    assert "| Generated tokens | 20 |" in run
+    assert rows
+    assert "Answers written from these passages:" in context
+    assert "Question: Where is the dog?" in members and "Answers written" not in members
+    assert thinking.value == "some reasoning"
+    member_rows = [line for line in run.splitlines() if line.startswith("| Member")]
+    assert not any(word in " ".join(member_rows).casefold() for word in ("score", "rank", "best", "winner"))
+
+
+@pytest.mark.parametrize(
+    ("scripted", "llm"),
+    [
+        (
+            {
+                "fc-a": fake_cloud("fc-a", [f"{NO_EVIDENCE_MARKER} Nothing."]),
+                "fc-b": fake_cloud("fc-b", [f"{NO_EVIDENCE_MARKER} No."]),
+            },
+            "| LLM | none: every member found no answer, so `fc-c` wasn't asked |",
+        ),
+        (
+            {"fc-c": fake_cloud("fc-c", fail=fake_rate_limit("fc-c"))},
+            "| LLM | `fc-c` (FakeCloud) failed: it limited the rate |",
+        ),
+        (
+            {
+                "fc-a": fake_cloud("fc-a", fail=fake_rate_limit("fc-a")),
+                "fc-b": fake_cloud("fc-b", fail=fake_rate_limit("fc-b")),
+            },
+            "| LLM | `fake-llm`, alone, after every member failed |",
+        ),
+    ],
+    ids=["all abstained", "synthesizer failed", "local alone"],
+)
+def test_the_research_tab_says_who_wrote_the_final_answer_whatever_the_outcome(library, tmp_path, scripted, llm):
+    library.add(tmp_path)
+    interface, _ = ensemble_interface(library, scripted)
+    answer = ask_ensemble(interface)[-1][4]
+
+    run, _, context, _, members, members_shown = research(interface, answer)
+
+    assert llm in run
+    assert members_shown.visible is True
+    assert run.count("| Member") == 2
+    assert "Question: Where is the dog?" in members, "the members' prompt, even when every member failed"
+    if answer.synthesis_messages:
+        assert "Answers written from these passages:" in context
+    if answer.outcome.value == "all abstained":
+        assert context == ""
+
+
+def test_when_the_local_model_answers_alone_in_context_marks_its_own_passages(library, tmp_path):
+    library.add(tmp_path)
+    failing = {name: fake_cloud(name, fail=fake_rate_limit(name)) for name in ("fc-a", "fc-b")}
+    interface, _ = ensemble_interface(library, failing)
+    answer = ask_ensemble(interface)[-1][4]
+    assert len(answer.passages) > 1
+    # Its own window held fewer passages than everyone shared.
+    answer = dataclasses.replace(answer, final=dataclasses.replace(answer.final, passages=answer.final.passages[:1]))
+
+    _, rows, *_ = research(interface, answer)
+
+    assert [row[0] for row in rows if row[0]] == ["[1]"]
+
+
+def test_the_research_tab_still_shows_a_single_models_answer(library, tmp_path):
+    library.add(tmp_path)
+    interface, _ = ensemble_interface(library)
+    ask = handler(interface, "ask")
+    answer = list(
+        ask("Where is the dog?", [], formatting.ALL_CHAPTERS, "Same as the question", "fake-llm", [], [], None)
+    )[-1][4]
+
+    run, _, context, _, members, members_shown = research(interface, answer)
+
+    assert "| LLM | `fake-llm` |" in run
+    assert "Question: Where is the dog?" in context
+    # A single model's answer has no members: the accordion of their prompt is hidden (FR-033).
+    assert members == ""
+    assert members_shown.visible is False
+    [accordion] = labelled(interface, gr.Accordion, MEMBERS_PROMPT_LABEL)
+    assert accordion.visible is False, "hidden until an ensemble's answer"
+    assert research(interface, None)[-1].visible is False
+
+
+# The ensemble in the Summarization tab (specs/013-llm-ensemble, contracts/interface.md, "The Summarization tab")
+
+SUMMARY_A = "## Chapter overview\nAlpha says the quick brown fox jumps over the lazy dog."
+SUMMARY_B = "## Chapter overview\nBeta says the fox goes back to the forest to rest for the day."
+SUMMARY_FINAL = "## Chapter overview\nThe quick brown fox jumps over the lazy dog, then rests in the forest."
+
+
+def summary_models(**changes):
+    scripted = {
+        "fc-a": fake_cloud("fc-a", [SUMMARY_A]),
+        "fc-b": fake_cloud("fc-b", [SUMMARY_B]),
+        "fc-c": fake_cloud("fc-c", [SUMMARY_FINAL]),
+    }
+    scripted.update(changes)
+    return scripted
+
+
+def summary_places(places):
+    """Each member's place among the Summarization tab's outputs, as places_of() reads the Chat tab's."""
+    return [places[index : index + 5] for index in range(0, len(places), 5)]
+
+
+def summarize_with_ensemble(interface, library, tmp_path, members=("fc-a", "fc-b"), synthesizer="fc-c"):
+    """The Summarization tab's last update: its handler yields while the models write."""
+    book = library.add(tmp_path)
+    summarize = handler(interface, "summarize")
+    *_, last = summarize(book.book_id, 1, "brief", "Same as the book", "<ensemble>", [], list(members), synthesizer)
+    return last
+
+
+def test_a_summary_whose_page_closed_while_the_members_wrote_asks_no_synthesizer(library, tmp_path):
+    interface, llms = ensemble_interface(library, summary_models())
+    book = library.add(tmp_path)
+    summarize = handler(interface, "summarize")
+
+    updates = summarize(book.book_id, 1, "brief", "Same as the book", "<ensemble>", [], ["fc-a", "fc-b"], "fc-c")
+    waiting = next(updates)
+    # Gradio stops a generator at its next yield once the page is gone, and a plain handler never.
+    updates.close()
+
+    assert all(part == gr.skip() for part in waiting)
+    assert llms["fc-c"].calls == []
+
+
+def test_with_the_ensemble_off_the_summarization_tab_is_as_before(interface):
+    [summarize] = [fn for fn in interface.fns.values() if fn.api_name == "summarize"]
+
+    assert not labelled(interface, gr.Accordion, "The panel's summaries")
+    assert [component.label for component in summarize.inputs] == [
+        "Book",
+        "Chapter",
+        "Summary type",
+        "Write in",
+        "Model",
+        "If it fails, then",
+    ]
+    assert len(summarize.outputs) == 5
+
+
+def test_the_summarization_tab_offers_the_ensemble_with_a_notice_about_the_chapter(library):
+    interface, _ = ensemble_interface(library, summary_models())
+    picks = [fn.fn for fn in interface.fns.values() if handler_name(fn) == "on_model_pick"]
+
+    _, notice, shown_panel, _ = picks[1]("<ensemble>", ["fc-a", "fc-b"], "fc-c")
+
+    assert len(picks) == 2
+    assert notice.value.startswith(
+        "The chapter's text goes to FakeCloud: fc-a and fc-b, which summarize it each on their own."
+    )
+    assert shown_panel.visible
+    assert labelled(interface, gr.Dropdown, "Panel")[1].info == "Two or more models, each summarizing on its own."
+    assert labelled(interface, gr.Dropdown, "Synthesizer")[1].info == "Writes the final summary from the panel's."
+
+
+def test_a_synthesized_summary_is_reported_and_offered_with_the_panels_summaries(library, tmp_path):
+    interface, _ = ensemble_interface(library, summary_models())
+
+    report, text, name, file_text, download, *places = summarize_with_ensemble(interface, library, tmp_path)
+    (first, first_box, *_), (second, second_box, *_), *rest = summary_places(places)
+
+    assert re.match(
+        r"Synthesized by fc-c \(FakeCloud\) from 2 summaries, with the chapter's text, in 1 step and \d+ s\. "
+        r"Cites \d+ passages?\. Read 100 tokens and generated 20\.",
+        report,
+    )
+    assert text.startswith("## Chapter overview\nThe quick brown fox")
+    assert name.endswith("_chapter_01_brief.md") and download.interactive
+    assert file_text.endswith(
+        "Synthesized by `fc-c`, a cloud model from FakeCloud, from summaries by `fc-a` (FakeCloud) and `fc-b` "
+        "(FakeCloud).\n"
+    )
+    assert re.fullmatch(r"fc-a · FakeCloud: summarized in \d+ s", first.label) and first.visible and not first.open
+    assert first_box.startswith("Read **") and "Alpha says the quick brown fox" in first_box
+    assert second.label.startswith("fc-b · FakeCloud: summarized in ") and second.visible
+    assert all(not place[0].visible for place in rest)
+
+
+def test_a_step_at_its_token_limit_is_said_in_the_report_and_in_its_members_box(library, tmp_path):
+    cut_off = {"finish_reasons": [FINISHED_BY_LENGTH]}
+    scripted = {
+        "fc-a": fake_cloud("fc-a", [SUMMARY_A], **cut_off),
+        "fc-c": fake_cloud("fc-c", [SUMMARY_FINAL], **cut_off),
+    }
+    interface, _ = ensemble_interface(library, summary_models(**scripted))
+
+    report, *outputs = summarize_with_ensemble(interface, library, tmp_path)
+    (_, first_box, *_), (_, second_box, *_), *_ = summary_places(outputs[4:])
+
+    # The synthesis's step and a member's, each said where its summary is, as a single model's (SC-012).
+    warning = "⚠️ 1 step hit the token limit: raise it in the configuration."
+    assert report.startswith("Synthesized by fc-c (FakeCloud)") and warning in report
+    assert warning in first_box
+    assert "hit the token limit" not in second_box
+
+
+def test_a_failed_member_has_its_line_in_the_report_and_its_box(library, tmp_path):
+    interface, _ = ensemble_interface(
+        library, summary_models(**{"fc-b": fake_cloud("fc-b", fail=fake_rate_limit("fc-b"))})
+    )
+
+    report, *outputs = summarize_with_ensemble(interface, library, tmp_path)
+    _, second, *_ = summary_places(outputs[4:])
+
+    assert report.startswith("Synthesized by fc-c (FakeCloud) from 1 summary, with the chapter's text")
+    assert report.endswith("\n\n⚠️ fc-b (FakeCloud) failed at step 1: it limited the rate.")
+    assert second[0].label == "⚠️ fc-b · FakeCloud: failed"
+    assert second[1] == "⚠️ fc-b (FakeCloud) failed at step 1: it limited the rate."
+    assert (second[2], second[3], second[4].interactive) == ("", "", False)
+
+
+def test_when_the_synthesizer_fails_there_is_nothing_to_download_and_the_members_summaries_show(library, tmp_path):
+    interface, _ = ensemble_interface(
+        library, summary_models(**{"fc-c": fake_cloud("fc-c", fail=fake_rate_limit("fc-c"))})
+    )
+
+    report, text, name, _, download, *places = summarize_with_ensemble(interface, library, tmp_path)
+    first, second, *_ = summary_places(places)
+
+    # The chapter fitted, so it went with the summaries, and the report says so (FR-009, FR-021).
+    assert report == (
+        "⚠️ fc-c (FakeCloud) failed at step 1: it limited the rate. It was asked with the members' summaries and "
+        "the chapter's text. The members' summaries are below; no final summary was written, so there is nothing "
+        "to download."
+    )
+    assert (text, name) == ("", "")
+    assert not download.interactive
+    assert "Alpha says" in first[1] and "Beta says" in second[1]
+    # Each member's summary is still offered, under its model's name: it is that model's own.
+    assert first[2].endswith("_chapter_01_brief_fc-a.md") and first[4].interactive
+    assert second[3].endswith("Written by `fc-b`, a cloud model from FakeCloud, as a member of the ensemble's panel.\n")
+
+
+def test_when_every_member_fails_the_report_says_so_then_is_the_local_summarys_then_their_lines(library, tmp_path):
+    failing = {name: fake_cloud(name, fail=fake_rate_limit(name)) for name in ("fc-a", "fc-b")}
+    interface, _ = ensemble_interface(library, summary_models(**failing))
+
+    report, text, _, file_text, download, *_ = summarize_with_ensemble(interface, library, tmp_path)
+
+    alone, local = report.split("\n\n")[:2]
+    assert alone == "⚠️ Every member failed, so `fake-llm` summarized the chapter alone, locally."
+    assert local.startswith("Read **")
+    assert report.endswith(
+        "\n\n⚠️ fc-a (FakeCloud) failed at step 1: it limited the rate.\n\n⚠️ fc-b (FakeCloud) failed at step 1: it "
+        "limited the rate."
+    )
+    assert download.interactive
+    assert "Written by `fake-llm`, a local model, after every member of the panel failed" in file_text
+
+
+def test_a_synthesis_without_the_chapter_says_so():
+    final = summary(strategy="synthesis", model="fc-c", provider="fakecloud", steps=1)
+    member = MemberSummary(0, "fc-a", "fakecloud", MemberOutcome.ANSWERED, summary(), None, 1.0)
+    ensemble = EnsembleSummary(
+        "book_001",
+        "The Book",
+        4,
+        "Costs",
+        "standard",
+        None,
+        (member,),
+        (0,),
+        "fc-c",
+        "fakecloud",
+        EnsembleOutcome.SYNTHESIZED,
+        final,
+        False,
+        None,
+        41.0,
+    )
+
+    report = formatting.ensemble_summary_report(ensemble, cloud_models())
+
+    assert report.startswith(
+        "Synthesized by fc-c (FakeCloud) from 1 summary, without the chapter's text, which didn't fit, in 1 step "
+        "and 41 s."
+    )
+
+
+def failed_synthesis(order, read_chapter, failure):
+    member = MemberSummary(0, "fc-a", "fakecloud", MemberOutcome.ANSWERED, summary(), None, 1.0)
+    return EnsembleSummary(
+        "book_001",
+        "The Book",
+        4,
+        "Costs",
+        "standard",
+        None,
+        (member,),
+        order,
+        "fc-c",
+        "fakecloud",
+        EnsembleOutcome.SYNTHESIZER_FAILED,
+        None,
+        read_chapter,
+        failure,
+        41.0,
+    )
+
+
+def test_a_failed_synthesis_asked_without_the_chapter_says_its_text_didnt_go():
+    declined = Attempt("fc-c", "fakecloud", FailureReason.DECLINED, step=1)
+
+    report = formatting.ensemble_summary_report(failed_synthesis((0,), False, declined), cloud_models())
+
+    # The notice said the chapter may go: the report says it didn't (FR-009, FR-021).
+    assert report.startswith(
+        "⚠️ fc-c (FakeCloud) failed at step 1: it declined the request. It was asked with the members' summaries, "
+        "without the chapter's text, which didn't fit. The members' summaries are below;"
+    )
+
+
+def test_a_synthesis_too_long_to_send_says_nothing_was_sent():
+    too_long = Attempt("fc-c", "fakecloud", FailureReason.TOO_LONG, "the summaries don't fit its context")
+
+    report = formatting.ensemble_summary_report(failed_synthesis((), True, too_long), cloud_models())
+
+    # Never the provider's rejection of a request it didn't see, nor what it was asked with (FR-025).
+    assert report.startswith(
+        "⚠️ fc-c (FakeCloud) failed: the summaries don't fit its context, so nothing was sent. The members' "
+        "summaries are below;"
+    )
+
+
+# Another panel or synthesizer for a tab's requests (specs/013-llm-ensemble, US3, FR-007)
+
+
+def test_a_panel_changed_in_one_tab_is_that_tabs_alone(library, tmp_path):
+    interface, llms = ensemble_interface(library, summary_models())
+    book = library.add(tmp_path)
+    ask = handler(interface, "ask")
+    summarize = handler(interface, "summarize")
+
+    *_, (_, _, _, _, answer, *_) = ask(
+        "Where is the dog?",
+        [],
+        formatting.ALL_CHAPTERS,
+        "Same as the question",
+        "<ensemble>",
+        [],
+        ["fc-a", "fake-llm"],
+        "fc-b",
+    )
+    summary_panel = labelled(interface, gr.Dropdown, "Panel")[1].value
+    synthesizer = labelled(interface, gr.Dropdown, "Synthesizer")[1].value
+    list(summarize(book.book_id, 1, "brief", "Same as the book", "<ensemble>", [], summary_panel, synthesizer))
+
+    assert [member.model for member in answer.members] == ["fc-a", "fake-llm"]
+    assert answer.synthesizer == "fc-b"
+    assert (summary_panel, synthesizer) == (["fc-a", "fc-b"], "fc-c")
+    assert len(llms["fc-c"].calls) == 1
+
+
+def test_a_page_load_brings_back_the_local_model_and_the_defaults(library):
+    interface, _ = ensemble_interface(library)
+
+    models = [dropdown.value for dropdown in model_dropdowns(interface)]
+    panels = [dropdown.value for dropdown in labelled(interface, gr.Dropdown, "Panel")]
+    synthesizers = [dropdown.value for dropdown in labelled(interface, gr.Dropdown, "Synthesizer")]
+
+    assert models == ["fake-llm", "fake-llm"]
+    assert panels == [["fc-a", "fc-b"], ["fc-a", "fc-b"]]
+    assert synthesizers == ["fc-c", "fc-c"]
+
+
+def test_the_synthesizers_choices_leave_out_the_panels_members(library):
+    interface, _ = ensemble_interface(library)
+
+    synthesizer, _ = handler_named(interface, "on_members_pick")("<ensemble>", ["fake-llm", "fc-c"], "fc-b")
+
+    assert synthesizer.choices == [("fc-a · FakeCloud", "fc-a"), ("fc-b · FakeCloud", "fc-b")]
+    assert synthesizer.value == "fc-b"
+
+
+def test_a_page_left_open_across_a_restart_naming_a_model_no_longer_offered_is_refused(library, tmp_path):
+    library.add(tmp_path)
+    interface, llms = ensemble_interface(library)
+
+    with pytest.raises(gr.Error, match=r"fc-z isn't offered\. Offered: fake-llm \(local\), fc-a \(FakeCloud\)"):
+        ask_ensemble(interface, members=["fc-a", "fc-z"])
+
+    assert all(llm.calls == [] for llm in llms.values())

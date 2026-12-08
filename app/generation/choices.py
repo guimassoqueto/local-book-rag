@@ -117,10 +117,25 @@ class ModelChoices:
         Raises:
             ModelChoiceError: as describe() does.
         """
-        return [
-            self._local if option.local else self._clouds[option.name][0].model(option.name)
-            for option in self.describe(model, fallbacks)
-        ]
+        return [self.provider_of(option.name) for option in self.describe(model, fallbacks)]
+
+    def provider_of(self, name: str) -> LLMProvider:
+        """The provider of a model offered: the local model's, or a cloud model's from its provider kind.
+
+        Raises:
+            ModelChoiceError: the name isn't offered.
+        """
+        if name == self._local.model:
+            return self._local
+        if name not in self._clouds:
+            raise self._refusal(f"{name} isn't offered.")
+        provider, _ = self._clouds[name]
+        return provider.model(name)
+
+    def offered_list(self) -> str:
+        """The models offered, as a refusal lists them: each name, then where it runs, `local` or its
+        provider's label, in parentheses, separated by commas."""
+        return ", ".join(f"{option.name} ({option.provider_label})" for option in self.offered())
 
     def is_cloud_provider(self, provider: str | None) -> bool:
         """Whether a provider's name is that of a cloud provider kind the app implements, configured
@@ -132,6 +147,13 @@ class ModelChoices:
         if provider == self._local.provider:
             return LOCAL_LABEL
         return self._setup.kinds.get(provider, provider)
+
+    def origin_of(self, provider: str) -> str:
+        """Where a model runs, as a downloaded file's closing note says it: a local model, or a cloud
+        model from its provider."""
+        if self.is_cloud_provider(provider):
+            return f"a cloud model from {self.label_of(provider)}"
+        return "a local model"
 
     def check(self) -> list[ProviderCheck]:
         """Each configured provider's check, which contacts it."""
@@ -158,8 +180,7 @@ class ModelChoices:
         return ModelOption(self._local.model, self._local.provider, LOCAL_LABEL, True)
 
     def _refusal(self, problem: str) -> ModelChoiceError:
-        offered = ", ".join(f"{option.name} ({option.provider_label})" for option in self.offered())
-        return ModelChoiceError(f"{problem} Offered: {offered}.")
+        return ModelChoiceError(f"{problem} Offered: {self.offered_list()}.")
 
 
 def moves_on(error: BookRagError) -> bool:
@@ -181,7 +202,8 @@ def failed_attempt(
         llm: the model that failed.
         error: its failure: a cloud provider's, with its reason, or a model's own error.
         step: for a summary, the step that failed.
-        prompt_tokens: for a summary, the tokens its finished steps read.
+        prompt_tokens: for a summary, the tokens its finished steps read; for an ensemble's answer,
+            those of a reply that came back without text.
         completion_tokens: likewise, the tokens they generated.
     """
     tokens = {"step": step, "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens}

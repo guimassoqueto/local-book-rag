@@ -95,6 +95,9 @@ class FailureReason(StrEnum):
     # The account can't pay: out of credit, or over a spending or usage limit. Waiting doesn't fix
     # it, so it is never tried again (specs/009, research.md R5).
     OUT_OF_CREDIT = "out of credit"
+    # An ensemble's synthesis prompt that doesn't fit the synthesizer's context: never sent, so no
+    # provider did anything with it (specs/013-llm-ensemble, FR-025). No provider raises it.
+    TOO_LONG = "too long"
 
     def describe(self, detail: str = "") -> str:
         """The reason in the words every interface shows, such as "it limited the rate"."""
@@ -109,6 +112,8 @@ class FailureReason(StrEnum):
             return f"it declined the request ({detail})" if detail else "it declined the request"
         if self is FailureReason.REJECTED:
             return f"it rejected the request: {detail}" if detail else "it rejected the request"
+        if self is FailureReason.TOO_LONG:
+            return f"{detail or "the prompt doesn't fit its context"}, so nothing was sent"
         return _FIXED_WORDS[self]
 
 
@@ -131,8 +136,9 @@ class Attempt:
         reason: why it failed.
         detail: the provider's words, such as a refusal's category or the API's error type. Never
             the key.
-        prompt_tokens: for a summary's attempt, the tokens its finished steps read; None for an
-            answer's.
+        prompt_tokens: for a summary's attempt, the tokens its finished steps read; for an ensemble
+            member's or synthesizer's answer, its reply's, when it came back without text; None for
+            any other answer's.
         completion_tokens: likewise, the tokens they generated.
         step: for a summary's attempt, the step that failed; None for an answer's.
     """

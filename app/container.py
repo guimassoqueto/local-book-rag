@@ -3,14 +3,17 @@
 import logging
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from app.config.loader import load_settings
-from app.config.settings import EnvironmentSettings, Settings
+from app.config.settings import EnvironmentSettings, Settings, read_ensemble_settings
 from app.embeddings.factory import create_embedding_provider
 from app.generation.anthropic_provider import AnthropicCloud
 from app.generation.choices import ModelChoices
 from app.generation.cloud import CloudProvider
+from app.generation.ensemble import PanelChoices, create_panel_choices
+from app.generation.ensemble_answers import EnsembleAnswering
+from app.generation.ensemble_summaries import EnsembleSummarizer
 from app.generation.factory import create_cloud_providers, create_llm_provider
 from app.generation.gemini_provider import GeminiCloud
 from app.generation.openai_provider import OpenAICloud
@@ -65,6 +68,11 @@ class Container:
     questions: QuestionAnsweringService
     summaries: ChapterSummarizer
     models: ModelChoices
+    # The ensemble's (specs/013-llm-ensemble). A container built by hand, as a test builds one, gets
+    # those of a deployment whose flag is off.
+    panels: PanelChoices = field(default_factory=PanelChoices.off)
+    ensemble_answers: EnsembleAnswering | None = None
+    ensemble_summaries: EnsembleSummarizer | None = None
 
 
 def build_container(console_logs: bool = False) -> Container:
@@ -97,11 +105,13 @@ def assemble(
         settings: the configuration.
         environment: the services and directories.
         collection_prefix: what this library's ChromaDB collections start with.
-        environ: where the cloud providers' settings are read; none offers no cloud model.
+        environ: where the cloud providers' settings and the ensemble's are read; none offers no
+            cloud model, and no ensemble.
 
     Raises:
         ConfigurationError: cloud_profiles names a provider kind the app doesn't implement, or a
-            provider's models are allowed without a profile. Nothing contacts a provider.
+            provider's models are allowed without a profile, or the ensemble's settings break a
+            rule (specs/013-llm-ensemble). Nothing contacts a provider.
     """
     runtime = OllamaRuntime(environment.ollama_base_url, settings.ollama.request_timeout_seconds)
     chroma = ChromaServer(environment.chroma_host, environment.chroma_port)
@@ -132,20 +142,26 @@ def assemble(
         log_event(
             logger, "cloud provider not offered", logging.WARNING, provider=problem.provider, missing=problem.missing
         )
+    # After the warnings, which say why a provider's models aren't offered to the ensemble either.
+    panels = create_panel_choices(models, read_ensemble_settings(environ or {}))
     summarizer = ChapterSummarizer(settings, models, catalog, processed, data.summaries, retrieval)
+    questions = QuestionAnsweringService(settings, retrieval, models)
     return Container(
         settings=settings,
         environment=environment,
         runtime=runtime,
-        health=HealthService(settings, runtime, chroma, indexes, models=models),
+        health=HealthService(settings, runtime, chroma, indexes, models=models, panels=panels),
         indexes=indexes,
         books=BookService(data, guard, ingestion, indexes, settings.uploads.max_size_mb * 2**20),
         library=LibraryService(data, guard, ingestion, indexes, summarizer),
         resets=ResetService(data, guard),
         retrieval=retrieval,
-        questions=QuestionAnsweringService(settings, retrieval, models),
+        questions=questions,
         summaries=summarizer,
         models=models,
+        panels=panels,
+        ensemble_answers=EnsembleAnswering(settings, questions, panels),
+        ensemble_summaries=EnsembleSummarizer(settings, summarizer, panels),
     )
 
 

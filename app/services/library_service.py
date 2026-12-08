@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from app.errors import BookRagError, MissingOriginalError, NothingToReindexError
 from app.generation.summarization import ChapterSummarizer
@@ -47,9 +48,12 @@ class ReindexReport:
         failed: books with no working revision that still can't be indexed.
         summaries_regenerated: saved summaries written again.
         summaries_failed: saved summaries that couldn't be, and why. The index is live anyway.
-        summaries_kept: saved summaries that a cloud model wrote, left as they were, each as
-            "book_001, chapter_04_standard (<model>, <provider label>)". Their references may
-            name sections that the rebuild changed (FR-023).
+        summaries_kept: saved summaries that a cloud model wrote, or the ensemble synthesized, left
+            as they were, each as "book_001, chapter_04_standard (<model>, <provider label>)", or
+            "(synthesized by <model>, <provider label>, from <members>)" (specs/013). Their
+            references may name sections that the rebuild changed (FR-023).
+        summaries_synthesized: whether any summary kept was an ensemble's synthesis, which the
+            notice then names beside the cloud models (specs/013-llm-ensemble).
     """
 
     index_version: int
@@ -62,6 +66,7 @@ class ReindexReport:
     summaries_regenerated: int
     summaries_failed: tuple[str, ...]
     summaries_kept: tuple[str, ...] = ()
+    summaries_synthesized: bool = False
 
 
 class LibraryService:
@@ -164,8 +169,8 @@ class LibraryService:
             self._drop_previous(previous, books, changes)
             self._catalog.end_operation(journal)
 
-        regenerated, summaries_failed, summaries_kept = (
-            self._regenerate_summaries(progress) if regenerate_summaries else (0, [], [])
+        regenerated, summaries_failed, summaries_kept, synthesized = (
+            self._regenerate_summaries(progress) if regenerate_summaries else (0, [], [], False)
         )
         result = ReindexReport(
             index_version=staging.version,
@@ -178,6 +183,7 @@ class LibraryService:
             summaries_regenerated=regenerated,
             summaries_failed=tuple(summaries_failed),
             summaries_kept=tuple(summaries_kept),
+            summaries_synthesized=synthesized,
         )
         log_event(logger, "library rebuilt", books=result.books, chunks=result.chunks)
         return result
@@ -243,27 +249,29 @@ class LibraryService:
             if book.book_id in rebuilt and book.revision != _NO_REVISION:
                 self._data.processed.delete_revision(book.book_id, book.revision)
 
-    def _regenerate_summaries(self, progress: Progress) -> tuple[int, list[str], list[str]]:
+    def _regenerate_summaries(self, progress: Progress) -> tuple[int, list[str], list[str], bool]:
         """Write saved summaries again with the local model, in the language they were saved in.
 
         The rebuild is live by now, so a summary that fails is reported, not raised, and a
         summary whose chapter no longer exists is left alone. So is one that a cloud model wrote,
-        whether or not its provider is configured now: no cloud model is called (FR-023).
+        whether or not its provider is configured now: no cloud model is called (FR-023). So is an
+        ensemble's synthesis, whichever model the synthesizer was (specs/013-llm-ensemble, FR-029).
 
         Returns:
-            How many were written, a description of each that failed, and of each kept.
+            How many were written, a description of each that failed, and of each kept, and whether
+            any kept was an ensemble's synthesis.
         """
         written = 0
         failed: list[str] = []
         kept: list[str] = []
+        synthesized = False
         with progress.stage("summaries") as stage:
             remaining = []
             for book_id, path in self._data.summaries.saved():
                 metadata = self._data.summaries.metadata(path)
-                provider = metadata.get("provider")
-                if self._summarizer.cloud_written(provider):
-                    label = self._summarizer.label_of(provider)
-                    kept.append(f"{book_id}, {path.stem} ({metadata.get('model')}, {label})")
+                if self._summarizer.kept(metadata):
+                    kept.append(f"{book_id}, {path.stem} ({self._kept_origin(metadata)})")
+                    synthesized = synthesized or _synthesized(metadata)
                     continue
                 number, summary_type = _parse_summary_name(path)
                 if number in {chapter for chapter, _ in self._catalog.chapters(book_id)}:
@@ -281,7 +289,24 @@ class LibraryService:
                 except BookRagError as exc:
                     failed.append(f"{book_id}, {path.stem}: {exc}")
                 stage.advance()
-        return written, failed, kept
+        return written, failed, kept, synthesized
+
+    def _kept_origin(self, metadata: dict[str, Any]) -> str:
+        """Who wrote a kept summary: its model and provider, or an ensemble's synthesizer, then the
+        members whose summaries it drew on (specs/013-llm-ensemble, contracts/records.md)."""
+        label = self._summarizer.label_of(metadata.get("provider") or "")
+        ensemble = metadata.get("ensemble") or {}
+        if not _synthesized(metadata):
+            return f"{metadata.get('model')}, {label}"
+        synthesizer = (ensemble.get("synthesizer") or {}).get("model") or metadata.get("model")
+        members = [member.get("model") for member in ensemble.get("members", []) if member.get("outcome") != "failed"]
+        drawn = members[0] if len(members) == 1 else f"{', '.join(members[:-1])} and {members[-1]}"
+        return f"synthesized by {synthesizer}, {label}, from {drawn}"
+
+
+def _synthesized(metadata: dict[str, Any]) -> bool:
+    """Whether a saved summary is an ensemble's synthesis (specs/013-llm-ensemble, contracts/records.md)."""
+    return (metadata.get("ensemble") or {}).get("outcome") == "synthesized"
 
 
 def _require_originals(books: list[Book]) -> None:

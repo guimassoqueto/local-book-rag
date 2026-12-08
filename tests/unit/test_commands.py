@@ -5,6 +5,7 @@ import dataclasses
 import json
 import logging
 import re
+from random import Random
 
 import anthropic
 import httpx2
@@ -14,13 +15,17 @@ from google.genai import _interactions as gemini_errors
 from pydantic import SecretStr
 
 from app import main
-from app.config.settings import EnvironmentSettings, ProviderCredentials
+from app.config.settings import EnsembleSettings, EnvironmentSettings, ProviderCredentials
 from app.container import Container
 from app.errors import AllModelsFailedError, ModelFailedError, ServiceUnavailableError
 from app.generation.anthropic_provider import AnthropicCloud
-from app.generation.base import FailureReason
+from app.generation.base import FINISHED_BY_LENGTH, FailureReason
 from app.generation.choices import ModelChoices
+from app.generation.ensemble import create_panel_choices
+from app.generation.ensemble_answers import ALL_ABSTAINED, EnsembleAnswering
+from app.generation.ensemble_summaries import EnsembleSummarizer
 from app.generation.factory import CloudSetup, create_cloud_providers
+from app.generation.prompts import NO_EVIDENCE_MARKER
 from app.generation.question_answering import QuestionAnsweringService
 from app.generation.summarization import ChapterSummarizer
 from app.services.health_service import CheckResult, HealthService
@@ -886,3 +891,481 @@ def test_doctor_prints_geminis_rows_and_never_the_key(container, library, capsys
     assert stopped.value.code == 1
     assert "[FAIL] gemini" in out and "Google refused the API key" in out
     assert GEMINI_KEY not in out
+
+
+# The ensemble in ask (specs/013-llm-ensemble, contracts/interface.md, "ask --ensemble")
+
+ALPHA = "Alpha says the dog rests [1]."
+BETA = "Beta says the dog jumps [1]."
+FINAL = "The dog jumps, then rests [1]."
+ASKED = {"question": "Where is the dog?", "book": [], "chapter": [], "language": None, "model": None, "fallback": []}
+
+
+def fake_cloud(name, replies=(), **options):
+    return FakeLLM(
+        list(replies) or [f"{name} on the dog [1]."], model=name, provider="fakecloud", cloud=True, **options
+    )
+
+
+def ensemble_container(container, library, scripted=None, enabled=True, local=None):
+    """The container with FakeCloud offering fc-a and fc-b, the default panel, and fc-c, the default
+    synthesizer, each scripted unless given, the local model too, and the order drawn from a seeded
+    generator. Returns it with the models, by name."""
+    llms = {
+        "fc-a": fake_cloud("fc-a", [ALPHA]),
+        "fc-b": fake_cloud("fc-b", [BETA]),
+        "fc-c": fake_cloud("fc-c", [FINAL]),
+    }
+    llms.update(scripted or {})
+    provider = FakeCloud(models=llms)
+    models = ModelChoices(
+        local or FakeLLM([LOCAL_ANSWER]), CloudSetup(((provider, tuple(llms)),), (), {"fakecloud": "FakeCloud"})
+    )
+    defaults = EnsembleSettings(True, ("fc-a", "fc-b"), "fc-c") if enabled else EnsembleSettings()
+    panels = create_panel_choices(models, defaults)
+    questions = QuestionAnsweringService(library.settings, library.retrieval, models)
+    answering = EnsembleAnswering(library.settings, questions, panels, lambda: Random(0))
+    summaries = ChapterSummarizer(
+        library.settings, models, library.catalog, library.processed, library.summary_documents, library.retrieval
+    )
+    replaced = dataclasses.replace(
+        container,
+        questions=questions,
+        models=models,
+        panels=panels,
+        ensemble_answers=answering,
+        summaries=summaries,
+        ensemble_summaries=EnsembleSummarizer(library.settings, summaries, panels, lambda: Random(0)),
+    )
+    return replaced, llms
+
+
+def ask_ensemble(container, capsys, **options):
+    return run(main._ask, container, capsys, **(ASKED | {"ensemble": True} | options))
+
+
+def test_ask_with_the_ensemble_says_where_the_question_goes_each_members_end_and_who_writes(
+    container, library, capsys, tmp_path
+):
+    library.add(tmp_path)
+    asked, _ = ensemble_container(container, library, {"fc-b": fake_cloud("fc-b", [BETA], delay=0.2)})
+
+    _, err = ask_ensemble(asked, capsys)
+
+    assert err[0].startswith(
+        "The question and the passages found go to FakeCloud: fc-a and fc-b, which answer it each on their own."
+    )
+    assert re.fullmatch(r"fc-a \(FakeCloud\) answered in \d+\.\d s\.", err[1])
+    assert re.fullmatch(r"fc-b \(FakeCloud\) answered in \d+\.\d s\.", err[2])
+    assert err[3:] == ["fc-c (FakeCloud) writes the final answer."]
+
+
+def test_ask_with_the_ensemble_prints_the_final_answer_its_sources_then_each_member_whole(
+    container, library, capsys, tmp_path
+):
+    library.add(tmp_path)
+    asked, _ = ensemble_container(container, library)
+
+    out, _ = ask_ensemble(asked, capsys)
+
+    lines = out.splitlines()
+    assert lines[0].strip() == FINAL
+    sources = lines.index("Sources:")
+    assert lines[sources + 1].startswith("  [1] ")
+    assert lines[sources + 2] == "Synthesized by fc-c (FakeCloud) from 2 answers"
+    assert TIMING.match(lines[sources + 3])
+    headers = [line for line in lines if line.startswith("--- ")]
+    assert [re.sub(r"answer [AB] ---$", "answer ? ---", header) for header in headers] == [
+        "--- fc-a (FakeCloud), answer ? ---",
+        "--- fc-b (FakeCloud), answer ? ---",
+    ]
+    assert sorted(header[-5] for header in headers) == ["A", "B"]
+    first = lines.index(headers[0])
+    assert lines[first + 1 : first + 4] == [ALPHA, "", "Sources:"]
+    assert lines[first + 4].startswith("  [1] ")
+    assert re.fullmatch(r"\d+\.\ds, 100 \+ 20 tokens", lines[first + 5])
+
+
+def test_ask_warns_when_the_synthesis_stopped_at_its_token_limit(container, library, capsys, tmp_path):
+    library.add(tmp_path)
+    asked, _ = ensemble_container(container, library, {"fc-c": fake_cloud("fc-c", [FINAL], finish_reasons=["length"])})
+
+    out, _ = ask_ensemble(asked, capsys)
+
+    lines = out.splitlines()
+    warning = "  The final answer stopped at its token limit: raise max_tokens in config/generation.yaml."
+    closing = "Synthesized by fc-c (FakeCloud) from 2 answers"
+    assert lines.index("Sources:") < lines.index(warning) < lines.index(closing)
+
+
+def test_ask_prints_a_failed_member_as_failed(container, library, capsys, tmp_path):
+    library.add(tmp_path)
+    failure = ModelFailedError("fc-b", "fakecloud", FailureReason.RATE_LIMITED, label="FakeCloud")
+    asked, _ = ensemble_container(container, library, {"fc-b": fake_cloud("fc-b", fail=failure)})
+
+    out, err = ask_ensemble(asked, capsys)
+
+    assert "fc-b (FakeCloud) failed: it limited the rate." in err
+    assert any(
+        re.fullmatch(r"--- fc-b \(FakeCloud\): failed after \d+\.\d s: it limited the rate ---", line)
+        for line in out.splitlines()
+    )
+    assert "Synthesized by fc-c (FakeCloud) from 1 answer" in out.splitlines()
+
+
+def test_ask_prints_the_tokens_a_reply_without_text_spent(container, library, capsys, tmp_path):
+    library.add(tmp_path)
+    # Each reply came back to its end without text, its whole limit spent on reasoning, and was billed (FR-015).
+    empty = {name: fake_cloud(name, [""], finish_reasons=[FINISHED_BY_LENGTH]) for name in ("fc-b", "fc-c")}
+    asked, _ = ensemble_container(container, library, empty)
+
+    with pytest.raises(SystemExit) as stopped:
+        main._ask(asked, argparse.Namespace(**(ASKED | {"ensemble": True})))
+
+    assert stopped.value.code == (
+        "fc-c (FakeCloud) failed: it gave no answer, after reading 100 tokens and generating 20; "
+        "no final answer was written."
+    )
+    member = r"--- fc-b \(FakeCloud\): failed after \d+\.\d s: it gave no answer, 100 \+ 20 tokens ---"
+    assert any(re.fullmatch(member, line) for line in capsys.readouterr().out.splitlines())
+
+
+def failing_members(*names):
+    return {
+        name: fake_cloud(name, fail=ModelFailedError(name, "fakecloud", FailureReason.RATE_LIMITED, label="FakeCloud"))
+        for name in names
+    }
+
+
+def test_ask_prints_the_sentence_no_model_wrote_when_every_member_abstained(container, library, capsys, tmp_path):
+    library.add(tmp_path)
+    abstention = f"{NO_EVIDENCE_MARKER} The passages don't say."
+    abstaining = {name: fake_cloud(name, [abstention]) for name in ("fc-a", "fc-b")}
+    asked, llms = ensemble_container(container, library, abstaining)
+
+    out, err = ask_ensemble(asked, capsys)
+
+    # The sentence isn't streamed, since no model writes it: the command prints it (FR-012).
+    lines = out.splitlines()
+    assert lines[0] == ALL_ABSTAINED
+    sources = lines.index("Sources:")
+    assert "  No member of the panel found an answer in the sources." in lines[sources:]
+    assert not any(line.startswith("Synthesized by ") for line in lines)
+    assert llms["fc-c"].calls == []
+    # After the notice, each member's end, and no line saying who writes the final answer.
+    assert sorted(err[1:]) == [
+        "fc-a (FakeCloud) found no answer in the passages.",
+        "fc-b (FakeCloud) found no answer in the passages.",
+    ]
+    # Each member's abstention, whole, under no letter, since none was sent.
+    assert [line for line in lines if line.startswith("--- ")] == [
+        "--- fc-a (FakeCloud) ---",
+        "--- fc-b (FakeCloud) ---",
+    ]
+    assert lines.count("  The model found no answer in the sources.") == 2
+
+
+def test_ask_says_the_local_model_answered_alone_when_every_member_failed(container, library, capsys, tmp_path):
+    library.add(tmp_path)
+    asked, llms = ensemble_container(container, library, failing_members("fc-a", "fc-b"))
+
+    out, err = ask_ensemble(asked, capsys)
+
+    # Said as it starts, and again under its sources (FR-024).
+    assert err[-1] == "Every member failed: fake-llm answers alone, locally."
+    assert sorted(err[1:3]) == [
+        "fc-a (FakeCloud) failed: it limited the rate.",
+        "fc-b (FakeCloud) failed: it limited the rate.",
+    ]
+    lines = out.splitlines()
+    assert lines[0].startswith(LOCAL_ANSWER.removesuffix("[1]."))
+    sources = lines.index("Sources:")
+    assert "Answered by fake-llm (local), alone, after every member failed" in lines[sources:]
+    assert llms["fc-c"].calls == []
+    failed = [line for line in lines if line.startswith("--- ")]
+    assert [re.sub(r"\d+\.\d s", "? s", line) for line in failed] == [
+        "--- fc-a (FakeCloud): failed after ? s: it limited the rate ---",
+        "--- fc-b (FakeCloud): failed after ? s: it limited the rate ---",
+    ]
+
+
+def test_ask_discards_the_local_models_text_when_every_model_failed(container, library, capsys, tmp_path):
+    library.add(tmp_path)
+    asked, llms = ensemble_container(container, library, failing_members("fc-a", "fc-b"), local=failing_local())
+
+    with pytest.raises(AllModelsFailedError):
+        main._ask(asked, argparse.Namespace(**(ASKED | {"ensemble": True})))
+
+    captured = capsys.readouterr()
+    assert captured.out.startswith("Half an answer")
+    err = captured.err.splitlines()
+    assert "Every member failed: fake-llm answers alone, locally." in err
+    assert err[-1] == "The text above is discarded: no model could answer."
+    assert llms["fc-c"].calls == []
+
+
+def test_when_the_synthesizer_fails_ask_prints_the_members_and_ends_with_status_1(container, library, capsys, tmp_path):
+    library.add(tmp_path)
+    failure = ModelFailedError("fc-c", "fakecloud", FailureReason.RATE_LIMITED, label="FakeCloud")
+    failing = fake_cloud("fc-c", fail=failure, text_before_failure="The dog")
+    asked, _ = ensemble_container(container, library, {"fc-c": failing})
+
+    with pytest.raises(SystemExit) as stopped:
+        main._ask(asked, argparse.Namespace(**(ASKED | {"ensemble": True})))
+
+    assert stopped.value.code == "fc-c (FakeCloud) failed: it limited the rate; no final answer was written."
+    captured = capsys.readouterr()
+    assert ALPHA in captured.out and BETA in captured.out
+    assert "The text above is discarded: no final answer was written." in captured.err
+
+
+@pytest.mark.parametrize(
+    ("options", "enabled", "message"),
+    [
+        (
+            [],
+            False,
+            "The ensemble isn't enabled: set ENSEMBLE_ENABLED, ENSEMBLE_MEMBERS and ENSEMBLE_SYNTHESIZER in .env, "
+            "then run make up, which empties the library.",
+        ),
+        (
+            ["--model", "fc-a"],
+            True,
+            "The ensemble's models are its panel and its synthesizer: it takes no model or fallbacks of its own.",
+        ),
+        (
+            ["--fallback", "fc-a"],
+            True,
+            "The ensemble's models are its panel and its synthesizer: it takes no model or fallbacks of its own.",
+        ),
+    ],
+)
+def test_ask_with_the_ensemble_is_refused_by_the_service_before_anything_is_searched(
+    container, library, monkeypatch, capsys, tmp_path, options, enabled, message
+):
+    library.add(tmp_path)
+    asked, llms = ensemble_container(container, library, enabled=enabled)
+    monkeypatch.setattr(main, "build_container", lambda console_logs=False: asked)
+
+    with pytest.raises(SystemExit) as stopped:
+        main.main(["ask", "Where is the dog?", "--ensemble", *options])
+
+    assert stopped.value.code == f"error: {message}"
+    assert capsys.readouterr().out == ""
+    assert all(llm.calls == [] for llm in llms.values())
+
+
+# The ensemble in summarize (specs/013-llm-ensemble, contracts/interface.md, "summarize --ensemble")
+
+SUMMARY_A = "## Chapter overview\nAlpha says the quick brown fox jumps over the lazy dog."
+SUMMARY_B = "## Chapter overview\nBeta says the fox goes back to the forest to rest for the day."
+SUMMARY_FINAL = "## Chapter overview\nThe quick brown fox jumps over the lazy dog, then rests in the forest."
+SUMMARIZED = {"chapter": 1, "type": "brief", "language": None, "save": False, "model": None, "fallback": []}
+
+
+def summary_container(container, library, **changes):
+    scripted = {
+        "fc-a": fake_cloud("fc-a", [SUMMARY_A]),
+        "fc-b": fake_cloud("fc-b", [SUMMARY_B]),
+        "fc-c": fake_cloud("fc-c", [SUMMARY_FINAL]),
+    }
+    scripted.update(changes)
+    return ensemble_container(container, library, scripted)
+
+
+def summarize_ensemble(container, capsys, book_id, **options):
+    return run(main._summarize, container, capsys, **(SUMMARIZED | {"book": book_id, "ensemble": True} | options))
+
+
+def test_summarize_with_the_ensemble_says_where_the_chapter_goes_each_models_progress_and_the_report(
+    container, library, capsys, tmp_path
+):
+    book = library.add(tmp_path)
+    asked, _ = summary_container(container, library)
+
+    _, err = summarize_ensemble(asked, capsys, book.book_id)
+
+    assert err[0].startswith(
+        "The chapter's text goes to FakeCloud: fc-a and fc-b, which summarize it each on their own."
+    )
+    assert "fc-a: Writing the final summary" in err and "fc-b: Writing the final summary" in err
+    assert "fc-c: Writing the final summary from 2 summaries" in err
+    [line] = [line for line in err if line.startswith("synthesis: ")]
+    assert re.fullmatch(
+        r"synthesis: \d+ steps, \d+ cited, \d+ statements without a source, \d+\.\ds, fc-c \(FakeCloud\), "
+        r"from 2 summaries with the chapter's text, 100 tokens read and 20 generated",
+        line,
+    )
+
+
+def test_summarize_with_the_ensemble_prints_the_final_summary_then_each_members(container, library, capsys, tmp_path):
+    book = library.add(tmp_path)
+    asked, _ = summary_container(container, library)
+
+    out, _ = summarize_ensemble(asked, capsys, book.book_id)
+
+    lines = out.splitlines()
+    assert lines[:2] == ["## Chapter overview", lines[1]] and lines[1].startswith("The quick brown fox jumps")
+    headers = [line for line in lines if line.startswith("--- ")]
+    assert [re.sub(r"summary [AB] ---$", "summary ? ---", header) for header in headers] == [
+        "--- fc-a (FakeCloud), summary ? ---",
+        "--- fc-b (FakeCloud), summary ? ---",
+    ]
+    assert out.index("Alpha says") > out.index(headers[0]) and out.index("Beta says") > out.index(headers[1])
+    reports = [line for line in lines if re.match(r"\w+: \d+/\d+ chunks in \d+ steps, ", line)]
+    assert len(reports) == 2
+    for name, report in zip(("fc-a", "fc-b"), reports, strict=True):
+        assert re.search(rf"\d+\.\ds, {name} \(FakeCloud\), \d+ tokens read and \d+ generated$", report)
+    assert out.index(reports[0]) < out.index(headers[1])
+
+
+def test_summarize_with_the_ensemble_saves_only_the_final_summary(container, library, capsys, tmp_path):
+    book = library.add(tmp_path)
+    asked, _ = summary_container(container, library)
+
+    _, err = summarize_ensemble(asked, capsys, book.book_id, save=True)
+
+    [saved] = [line for line in err if line.startswith("Saved to ")]
+    assert saved.endswith(f"{book.book_id}/chapter_01_brief.md")
+    folder = library.root / "summaries" / book.book_id
+    assert [path.name for path in folder.glob("*.md")] == ["chapter_01_brief.md"]
+    record = json.loads((folder / "chapter_01_brief.json").read_text(encoding="utf-8"))
+    assert (record["model"], record["ensemble"]["outcome"]) == ("fc-c", "synthesized")
+
+
+def test_when_the_synthesizer_fails_summarize_prints_the_members_saves_nothing_and_ends_with_status_1(
+    container, library, capsys, tmp_path
+):
+    book = library.add(tmp_path)
+    failure = ModelFailedError("fc-c", "fakecloud", FailureReason.RATE_LIMITED, label="FakeCloud")
+    asked, _ = summary_container(container, library, **{"fc-c": fake_cloud("fc-c", fail=failure)})
+
+    with pytest.raises(SystemExit) as stopped:
+        main._summarize(
+            asked, argparse.Namespace(**(SUMMARIZED | {"book": book.book_id, "save": True, "ensemble": True}))
+        )
+
+    assert stopped.value.code == (
+        "fc-c (FakeCloud) failed at step 1: it limited the rate; no final summary was written. It was asked with "
+        "the members' summaries and the chapter's text. Nothing was saved."
+    )
+    out = capsys.readouterr().out
+    assert "Alpha says" in out and "Beta says" in out
+    assert not list((library.root / "summaries").rglob("*.json"))
+
+
+def test_summarize_says_a_failed_member_as_it_fails_and_in_the_report(container, library, capsys, tmp_path):
+    book = library.add(tmp_path)
+    asked, llms = summary_container(container, library, **failing_members("fc-b"))
+
+    out, err = summarize_ensemble(asked, capsys, book.book_id)
+
+    # As it happens, then at the report's end, with the step it failed at (FR-023, FR-021).
+    assert "⚠️ fc-b (FakeCloud) failed: it limited the rate." in err
+    assert "fc-c: Writing the final summary from 1 summary" in err
+    assert err[-1] == "fc-b (FakeCloud) failed at step 1: it limited the rate."
+    [synthesis] = [line for line in err if line.startswith("synthesis: ")]
+    assert "from 1 summary with the chapter's text" in synthesis
+    lines = out.splitlines()
+    assert "--- fc-b (FakeCloud): failed: it limited the rate ---" in lines
+    assert "--- fc-a (FakeCloud), summary A ---" in lines
+    assert len(llms["fc-c"].calls) == 1
+
+
+def test_summarize_says_the_local_model_summarized_alone_when_every_member_failed(container, library, capsys, tmp_path):
+    book = library.add(tmp_path)
+    scripted = failing_members("fc-a", "fc-b") | {"fc-c": fake_cloud("fc-c", [SUMMARY_FINAL])}
+    asked, llms = ensemble_container(container, library, scripted, local=FakeLLM([SUMMARY_A]))
+
+    out, err = summarize_ensemble(asked, capsys, book.book_id)
+
+    # Said as it starts, then the local summary's report, as today's, then each failure (FR-024).
+    assert "Every member failed: fake-llm summarizes it alone, locally." in err
+    assert err[-2:] == [
+        "fc-a (FakeCloud) failed at step 1: it limited the rate.",
+        "fc-b (FakeCloud) failed at step 1: it limited the rate.",
+    ]
+    assert not [line for line in err if line.startswith("synthesis: ")]
+    lines = out.splitlines()
+    assert lines[:2] == SUMMARY_A.splitlines()
+    assert [line for line in lines if line.startswith("--- ")] == [
+        "--- fc-a (FakeCloud): failed: it limited the rate ---",
+        "--- fc-b (FakeCloud): failed: it limited the rate ---",
+    ]
+    assert llms["fc-c"].calls == []
+
+
+# Another panel or synthesizer for a command (specs/013-llm-ensemble, US3, FR-008, FR-038)
+
+ENSEMBLE_OFFERED = "Offered: fake-llm (local), fc-a (FakeCloud), fc-b (FakeCloud), fc-c (FakeCloud)."
+
+
+def test_member_and_synthesizer_each_replace_their_own_default(container, library, capsys, monkeypatch, tmp_path):
+    library.add(tmp_path)
+    asked, llms = ensemble_container(container, library)
+    monkeypatch.setattr(main, "build_container", lambda console_logs=False: asked)
+
+    main.main(
+        ["ask", "Where is the dog?", "--ensemble", "--member", "fc-a", "--member", "fake-llm", "--synthesizer", "fc-c"]
+    )
+    err = capsys.readouterr().err.splitlines()
+    main.main(["ask", "Where is the dog?", "--ensemble", "--synthesizer", "fake-llm"])
+    other = capsys.readouterr().err.splitlines()
+
+    assert err[0].startswith(
+        "The question and the passages found go to FakeCloud: fc-a, and to fake-llm, locally, which answer it each on "
+        "their own. Their answers, with the question and the passages, then go to FakeCloud: fc-c, which writes"
+    )
+    assert "If every member fails, the request ends with an error." in err[0]
+    assert len(llms["fc-b"].calls) == 1  # asked by the second request only
+    assert other[0].startswith("The question and the passages found go to FakeCloud: fc-a and fc-b, which answer")
+    assert "then go to fake-llm, locally, which writes the final answer." in other[0]
+
+
+@pytest.mark.parametrize("command", ["ask", "summarize"])
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        (["--member", "fc-a"], f"A panel needs two or more models. {ENSEMBLE_OFFERED}"),
+        (["--member", "fc-a", "--member", "fc-a"], f"fc-a is in the panel twice. {ENSEMBLE_OFFERED}"),
+        (["--member", "fc-a", "--member", "fc-x"], f"fc-x isn't offered. {ENSEMBLE_OFFERED}"),
+        (["--synthesizer", "fc-x"], f"fc-x isn't offered. {ENSEMBLE_OFFERED}"),
+        (["--synthesizer", ""], f"Name the model that writes the final answer. {ENSEMBLE_OFFERED}"),
+        (
+            ["--synthesizer", "fc-a"],
+            "fc-a is in the panel, so it can't write the final answer: pick a model outside the panel. "
+            f"{ENSEMBLE_OFFERED}",
+        ),
+    ],
+)
+def test_a_panel_that_breaks_a_rule_is_refused_by_the_service_before_anything_is_searched(
+    container, library, capsys, monkeypatch, tmp_path, command, options, message
+):
+    book = library.add(tmp_path)
+    asked, llms = ensemble_container(container, library)
+    monkeypatch.setattr(main, "build_container", lambda console_logs=False: asked)
+    arguments = ["ask", "Where is the dog?"] if command == "ask" else ["summarize", book.book_id, "1"]
+
+    with pytest.raises(SystemExit) as stopped:
+        main.main([*arguments, "--ensemble", *options])
+
+    assert stopped.value.code == f"error: {message}"
+    assert capsys.readouterr().out == ""
+    assert all(llm.calls == [] for llm in llms.values())
+
+
+@pytest.mark.parametrize("command", ["ask", "summarize"])
+@pytest.mark.parametrize("options", [["--member", "fc-a", "--member", "fc-b"], ["--synthesizer", "fc-c"]])
+def test_a_panel_or_a_synthesizer_without_the_ensemble_is_refused_by_the_service(
+    container, library, capsys, monkeypatch, tmp_path, command, options
+):
+    book = library.add(tmp_path)
+    asked, llms = ensemble_container(container, library)
+    monkeypatch.setattr(main, "build_container", lambda console_logs=False: asked)
+    arguments = ["ask", "Where is the dog?"] if command == "ask" else ["summarize", book.book_id, "1"]
+
+    with pytest.raises(SystemExit) as stopped:
+        main.main([*arguments, *options])
+
+    assert stopped.value.code == "error: A panel and a synthesizer belong to the ensemble: ask for it to name them."
+    assert all(llm.calls == [] for llm in llms.values())

@@ -101,6 +101,12 @@ services:
       OPENAI_MODELS: ${OPENAI_MODELS:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODELS: ${GEMINI_MODELS:-}
+      # The ensemble: offered beside the single models when ENSEMBLE_ENABLED is true, its default
+      # panel and synthesizer naming models offered above. Changing any of the three recreates this
+      # container too, which empties the library.
+      ENSEMBLE_ENABLED: ${ENSEMBLE_ENABLED:-false}
+      ENSEMBLE_MEMBERS: ${ENSEMBLE_MEMBERS:-}
+      ENSEMBLE_SYNTHESIZER: ${ENSEMBLE_SYNTHESIZER:-}
 
     # The reranker runs inside this container, on the GPU when configured to.
     deploy:

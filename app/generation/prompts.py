@@ -1,12 +1,32 @@
 """Every prompt the application sends. Chat templates are the runtime's job: these are only messages."""
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 from app.generation.base import Message
 from app.ingestion.chunker import Chunk
 from app.ingestion.language import language_name, question_language
 
 NO_EVIDENCE_MARKER = "[NO-EVIDENCE]"
+
+# An ensemble's synthesis (specs/013-llm-ensemble, contracts/prompts.md). The rules from "Base every
+# factual statement" to the marker are the answering prompt's, so that the same reader reads the
+# synthesis. The members' answers come as drafts under letters, never with their models' names.
+_SYNTHESIS_SYSTEM = f"""You write the final answer to a question about books, from numbered passages retrieved from them, and from answers that other assistants wrote from the same passages.
+
+Follow these rules:
+- Base every factual statement on the passages. Never add facts from memory, even well-known ones.
+- Use the answers as drafts: keep what the passages support, and leave out what they don't, however many answers say it.
+- Where the answers disagree, check the passages, and follow them.
+- An answer that found nothing in the passages doesn't outweigh one that the passages support.
+- A number in an answer that matches no passage supports nothing: the claim it follows stands only if a passage supports it.
+- Cite the passages you rely on, with their numbers in square brackets, like [1] or [2][3].
+- Keep what the author states apart from what you infer. Introduce an inference as such, for example with "this suggests".
+- Preserve the author's meaning: don't strengthen, soften or generalize a claim.
+- If the passages answer only part of the question, answer that part and say what is missing.
+- If the passages don't answer the question at all, begin your reply with {NO_EVIDENCE_MARKER}, then say that the source doesn't contain enough information. Don't guess, and don't answer from general knowledge.
+- Write as if you were answering alone: don't mention the answers, their letters or who wrote them, not even to say that they agree.
+- {{language_rule}}"""  # noqa: E501
 
 _QUESTION_ANSWERING_SYSTEM = f"""You answer questions about books, using numbered passages retrieved from them.
 
@@ -72,6 +92,31 @@ last. If the material has nothing for a section, say so in one line. Don't add r
 citations: they are generated afterwards.
 
 {material}"""
+
+# An ensemble's summary (specs/013-llm-ensemble, contracts/prompts.md): the final step's prompt,
+# from the members' whole summaries, and the chapter's text when it fits beside them.
+_SUMMARY_SYNTHESIS_INSTRUCTIONS = """Write the final summary of the chapter "{chapter}" of "{book}", from the summaries below, which other assistants wrote of the whole chapter{source}
+
+{sections}
+
+{style}
+
+Aim for about {target_words} words. {keep} Draw on the whole chapter, from its first part to its
+last. If the chapter has nothing for a section, say so in one line. Don't mention the summaries,
+their letters or who wrote them. Don't add references or citations: they are generated afterwards.
+
+{summaries}{chapter_text}"""  # noqa: E501
+
+_WITH_THE_CHAPTER = (
+    ", and from the chapter's text, which follows them.",
+    "Keep only what the chapter's text supports, and leave out what it doesn't, however many summaries say it.",
+)
+_WITHOUT_THE_CHAPTER = (
+    ".",
+    "Where the summaries contradict each other, giving different facts about the same thing, such as two dates, "
+    "names or figures, leave the point out: the chapter isn't here to settle it. A difference of emphasis isn't a "
+    "contradiction.",
+)
 
 _VERIFICATION_INSTRUCTIONS = """Check the summary below against the source passages.
 
@@ -204,6 +249,57 @@ def question_answering_messages(question: str, passages: Sequence[Chunk], langua
     ]
 
 
+@dataclass(frozen=True)
+class PanelAnswer:
+    """A member's answer as a synthesis gets it (specs/013-llm-ensemble, contracts/prompts.md).
+
+    Attributes:
+        text: the answer as the reader left it: its citations kept, an invented number as written,
+            and the no-evidence marker removed.
+        abstained: it found no answer in the passages.
+        cut_off: it stopped at its token limit, so its end isn't all it had to say.
+    """
+
+    text: str
+    abstained: bool = False
+    cut_off: bool = False
+
+
+def answer_letter(position: int) -> str:
+    """The letter a synthesis gives the answer at this position of its drawn order: A, B and on."""
+    return chr(ord("A") + position)
+
+
+def synthesis_messages(
+    question: str, passages: Sequence[Chunk], answers: Sequence[PanelAnswer], language: str | None
+) -> list[Message]:
+    """Build the messages that ask for an ensemble's final answer.
+
+    Args:
+        question: what the user asked.
+        passages: the context every member got, numbered from 1 in this order.
+        answers: the members' answers, in the drawn order, which their letters follow.
+        language: the language to answer in. None means the question's, named as
+            question_answering_messages() names it.
+    """
+    context = "\n\n".join(format_passage(number, chunk) for number, chunk in enumerate(passages, start=1))
+    drafts = "\n\n".join(
+        f"{_answer_heading(answer_letter(position), answer)}\n{answer.text}" for position, answer in enumerate(answers)
+    )
+    system = _SYNTHESIS_SYSTEM.format(language_rule=_language_rule(language or question_language(question)))
+    user = f"Passages:\n\n{context}\n\nQuestion: {question}\n\nAnswers written from these passages:\n\n{drafts}"
+    return [Message("system", system), Message("user", user)]
+
+
+def _answer_heading(letter: str, answer: PanelAnswer) -> str:
+    notes = []
+    if answer.abstained:
+        notes.append("found no answer in the passages")
+    if answer.cut_off:
+        notes.append("stopped at its token limit")
+    return f"Answer {letter}, which {' and '.join(notes)}:" if notes else f"Answer {letter}:"
+
+
 def abstention_check_messages(question: str, reply: str) -> list[Message]:
     """Ask whether a finished reply answers its question, or says the passages can't."""
     return [
@@ -247,6 +343,53 @@ def final_summary_messages(
         sections=_sections(_summary_language(language, book_language)),
     )
     return [Message("system", system), Message("user", user)]
+
+
+def summary_synthesis_messages(
+    book: str,
+    chapter: str,
+    summaries: Sequence[PanelAnswer],
+    target_words: int,
+    style: str,
+    language: str | None,
+    book_language: str | None,
+    chapter_text: str | None,
+) -> list[Message]:
+    """Build the messages that ask for an ensemble's final summary.
+
+    Args:
+        book: the book's title.
+        chapter: the chapter's title.
+        summaries: the members' summaries, as their models wrote them, in the drawn order, which
+            their letters follow. One whose step stopped at its token limit is labelled as such.
+        target_words: the type's length.
+        style: the type's style.
+        language: the language asked for, if any.
+        book_language: the book's, which is the default.
+        chapter_text: the chapter's text, or None when it doesn't fit beside the summaries.
+    """
+    system = _SUMMARY_SYSTEM.format(language_rule=_summary_language_rule(language, book_language))
+    drafts = "\n\n".join(
+        f"{_summary_heading(answer_letter(position), summary)}\n{summary.text}"
+        for position, summary in enumerate(summaries)
+    )
+    source, keep = _WITHOUT_THE_CHAPTER if chapter_text is None else _WITH_THE_CHAPTER
+    user = _SUMMARY_SYNTHESIS_INSTRUCTIONS.format(
+        book=book,
+        chapter=chapter,
+        source=source,
+        sections=_sections(_summary_language(language, book_language)),
+        style=style,
+        target_words=target_words,
+        keep=keep,
+        summaries=drafts,
+        chapter_text="" if chapter_text is None else f"\n\nThe chapter's text:\n\n{chapter_text}",
+    )
+    return [Message("system", system), Message("user", user)]
+
+
+def _summary_heading(letter: str, summary: PanelAnswer) -> str:
+    return f"Summary {letter}, which stopped at its token limit:" if summary.cut_off else f"Summary {letter}:"
 
 
 def verification_messages(summary: str, sources: str) -> list[Message]:

@@ -18,7 +18,7 @@ from app.errors import (
 from app.generation.base import FINISHED_BY_LENGTH, Attempt, FailureReason
 from app.generation.choices import ModelChoices
 from app.generation.factory import CloudSetup, create_cloud_providers
-from app.generation.summarization import ChapterSummarizer, _Run
+from app.generation.summarization import ChapterSummarizer, SummaryRun, _Run, uncited
 from app.storage.catalog import Book, BookCatalog, BookStatus
 from app.storage.repositories import SummaryDocuments
 from app.utils.logging import INFERENCE_LOGGER, configure_logging
@@ -1112,3 +1112,113 @@ def test_a_downloaded_gemini_summary_names_google(settings, catalog, tmp_path, g
 
     assert text.endswith("\n\n---\n\nWritten by `gemini-a-001`, a cloud model from Google.\n")
     assert "AIza-test-gemini" not in text
+
+
+# The public steps, which the ensemble runs too (specs/013-llm-ensemble, research.md R9, R13)
+
+
+def test_chapter_loads_the_book_and_the_chapters_chunks_in_their_order(settings, catalog, tmp_path):
+    chunks = chapter(3)
+
+    loaded_book, loaded = summarizer(settings, FakeLLM([FINAL]), catalog, chunks[::-1], tmp_path).chapter("book_001", 4)
+
+    assert loaded_book.book_id == "book_001"
+    assert loaded == chunks
+
+
+def test_chapter_refuses_a_chapter_the_book_doesnt_have(settings, catalog, tmp_path):
+    with pytest.raises(ChapterNotFoundError):
+        summarizer(settings, FakeLLM([FINAL]), catalog, chapter(1), tmp_path).chapter("book_001", 9)
+
+
+def test_write_makes_one_models_whole_summary_and_counts_it_on_its_run(settings, catalog, tmp_path):
+    llm, chunks = FakeLLM(respond=lambda messages, parameters: FINAL), chapter(30)
+    service = summarizer(settings, llm, catalog, chunks, tmp_path)
+    loaded_book, loaded = service.chapter("book_001", 4)
+    run = SummaryRun(llm, loaded_book.language, None, loaded[0].chapter_title)
+
+    written = service.write(run, loaded_book, loaded, "standard", lambda message: None)
+
+    summarized = summarizer(settings, FakeLLM(respond=lambda messages, parameters: FINAL), catalog, chunks, tmp_path)
+    expected = summarized.summarize("book_001", 4, "standard")
+    assert (written.text, written.strategy, written.steps) == (expected.text, expected.strategy, expected.steps)
+    assert (run.steps, run.prompt_tokens, run.completion_tokens) == (
+        written.steps,
+        written.prompt_tokens,
+        written.completion_tokens,
+    )
+
+
+def test_a_failed_write_leaves_its_steps_and_tokens_on_its_run(settings, catalog, tmp_path):
+    llm = cloud(context_size=8192, fail=RATE_LIMITED, fail_after_calls=1, respond=lambda messages, parameters: FINAL)
+    service = summarizer(settings, choices(FakeLLM([FINAL]), llm), catalog, chapter(30), tmp_path)
+    loaded_book, loaded = service.chapter("book_001", 4)
+    run = SummaryRun(llm, loaded_book.language, None, loaded[0].chapter_title)
+
+    with pytest.raises(ModelFailedError):
+        service.write(run, loaded_book, loaded, "standard", lambda message: None)
+
+    assert (run.steps, run.prompt_tokens, run.completion_tokens) == (2, 100, 20)
+
+
+def test_summarize_with_runs_a_sequence_as_summarize_does(settings, catalog, tmp_path):
+    local, fc = FakeLLM([FINAL]), cloud(fail=RATE_LIMITED)
+    service = summarizer(settings, choices(local, fc), catalog, chapter(2, words=100), tmp_path)
+    loaded_book, loaded = service.chapter("book_001", 4)
+    progress = []
+
+    summary = service.summarize_with([fc, local], loaded_book, loaded, "standard", None, progress.append)
+
+    assert (summary.model, summary.provider) == ("fake-llm", "ollama")
+    assert [attempt.model for attempt in summary.attempts] == ["fc-a"]
+    assert "fc-a (FakeCloud) failed: it limited the rate. Starting again with fake-llm." in progress
+
+
+def test_cite_looks_each_statement_up_as_a_summary_does(settings, catalog, tmp_path):
+    chunks = chapter(2)
+    service = summarizer(settings, FakeLLM([FINAL]), catalog, chunks, tmp_path)
+    text = (
+        "## Main thesis\nThe first point is about the things you give up.\nAn unsupported claim, with no source at all."
+    )
+
+    cited, citations, statements, unsourced = service.cite(text, "book_001", 4, chunks)
+
+    assert cited == (
+        "## Main thesis\nThe first point is about the things you give up. [2]\n"
+        "An unsupported claim, with no source at all."
+    )
+    assert [citation.number for citation in citations] == [2]
+    assert (statements, unsourced) == (2, 1)
+
+
+@pytest.mark.parametrize(
+    ("metadata", "kept"),
+    [
+        ({"provider": "fakecloud"}, True),
+        ({"provider": "fakecloud", "ensemble": {"outcome": "synthesized"}}, True),
+        ({"provider": "ollama", "ensemble": {"outcome": "synthesized"}}, True),
+        ({"provider": "ollama"}, False),
+        ({"provider": "ollama", "ensemble": {"outcome": "local alone"}}, False),
+        ({}, False),
+    ],
+    ids=[
+        "a cloud model's",
+        "synthesized by a cloud model",
+        "synthesized by the local model",
+        "the local model's",
+        "the local model's alone after the panel failed",
+        "saved before the cloud providers",
+    ],
+)
+def test_kept_keeps_a_cloud_models_summary_and_a_synthesized_one(settings, catalog, tmp_path, metadata, kept):
+    service = summarizer(settings, choices(FakeLLM([FINAL]), cloud()), catalog, chapter(1), tmp_path)
+
+    assert service.kept(metadata) is kept
+
+
+def test_uncited_gives_a_summary_back_as_its_model_wrote_it(settings, catalog, tmp_path):
+    chunks = chapter(2)
+    summary = summarizer(settings, FakeLLM([FINAL]), catalog, chunks, tmp_path).summarize("book_001", 4, "standard")
+
+    assert "[1]" in summary.text and "## References" in summary.text
+    assert uncited(summary.text) == FINAL.strip()

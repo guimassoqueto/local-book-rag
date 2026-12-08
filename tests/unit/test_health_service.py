@@ -3,9 +3,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.config.settings import EnsembleSettings
 from app.errors import ModelNotFoundError, ServiceUnavailableError
 from app.generation.choices import ModelChoices
 from app.generation.cloud import ProviderCheck
+from app.generation.ensemble import create_panel_choices
 from app.generation.factory import CloudSetup, MissingSetting
 from app.services.health_service import HealthService
 from app.utils.gpu import GpuStatus
@@ -207,3 +209,56 @@ def test_without_any_provider_set_a_check_asked_for_has_todays_rows(settings):
     asked = check_list(settings, local_only, providers=True)
 
     assert asked == check_list(settings, None, providers=False)
+
+
+# The ensemble (specs/013-llm-ensemble, FR-027)
+
+
+def ensemble_checks(settings, models, ensemble, providers=False):
+    service = HealthService(
+        settings,
+        FakeRuntime(settings),
+        FakeChroma(),
+        FakeIndexes(),
+        lambda: GPU,
+        models=models,
+        panels=create_panel_choices(models, ensemble),
+    )
+    return service.run(providers=providers)
+
+
+def test_with_the_ensemble_on_its_row_names_the_panel_and_the_synthesizer_and_contacts_nothing(settings):
+    models, provider = cloud_choices(settings)
+    local = settings.llm.model
+
+    results = ensemble_checks(settings, models, EnsembleSettings(True, ("fc-a", local), "fc-b"))
+
+    assert [(result.name, result.ok, result.detail) for result in results if result.name == "ensemble"] == [
+        ("ensemble", True, f"members fc-a (FakeCloud), {local} (local); synthesizer fc-b (FakeCloud)")
+    ]
+    assert provider.requests == 0
+    assert models.local.calls == []
+
+
+def test_the_ensembles_row_comes_after_todays_and_before_the_providers(settings):
+    models, _ = cloud_choices(settings)
+    ensemble = EnsembleSettings(True, ("fc-a", "fc-b"), settings.llm.model)
+
+    names = [result.name for result in ensemble_checks(settings, models, ensemble, providers=True)]
+
+    assert names == [
+        *(result.name for result in check_list(settings, None, providers=False)),
+        "ensemble",
+        "fakecloud fc-a",
+        "fakecloud fc-b",
+    ]
+
+
+@pytest.mark.parametrize("providers", [False, True])
+def test_with_the_ensemble_off_the_rows_are_todays(settings, providers):
+    models, _ = cloud_choices(settings)
+
+    off = ensemble_checks(settings, models, EnsembleSettings(False, ("nonsense",), None), providers)
+
+    assert off == check_list(settings, models, providers)
+    assert "ensemble" not in [result.name for result in off]

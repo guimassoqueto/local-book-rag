@@ -20,6 +20,7 @@ from app.generation.base import (
 )
 from app.generation.choices import ModelChoices, failed_attempt, moves_on
 from app.generation.citations import Citation, normalize_citations, resolve_citations
+from app.generation.downloads import file_name, name_part
 from app.generation.prompts import (
     NO_EVIDENCE_MARKER,
     abstention_check_messages,
@@ -92,6 +93,22 @@ class Answer:
 
 
 @dataclass(frozen=True)
+class AnswerFile:
+    """An answer as a Markdown file of its own, which the Chat tab downloads with the ensemble on
+    (specs/013-llm-ensemble).
+
+    Attributes:
+        name: the file's name, with `.md`: `answer_` and the question's words, then a panel
+            member's model.
+        text: the question as a title, the answer as the tab shows it, the sources it cites, and a
+            closing note naming the model that wrote it.
+    """
+
+    name: str
+    text: str
+
+
+@dataclass(frozen=True)
 class Reply:
     """What a model's reply says, whichever way that model writes it."""
 
@@ -130,22 +147,32 @@ def check_abstention(llm: LLMProvider, question: str, reply: Reply, parameters: 
         reply: the reply, as read_reply() read it.
         parameters: the reply's parameters. The check keeps its token limit, at temperature 0.
     """
+    return abstention_checked(llm, question, reply, parameters)[0]
+
+
+def abstention_checked(
+    llm: LLMProvider, question: str, reply: Reply, parameters: GenerationParameters
+) -> tuple[Reply, Generation | None]:
+    """check_abstention()'s reply, and the check's own generation: None when no check was made, or
+    when its call failed. A benchmark counts its tokens and time beside the reply's, since its
+    provider bills them too (specs/013-llm-ensemble, FR-031)."""
     if reply.insufficient_evidence or not llm.check_abstentions:
-        return reply
+        return reply, None
     messages = abstention_check_messages(question, reply.text)
     needed = sum(llm.count_tokens(message.content) for message in messages) + parameters.max_tokens
     if needed > llm.context_size():
         log_event(logger, "abstention check skipped", logging.WARNING, model=llm.model, reason="context")
-        return reply
+        return reply, None
     try:
-        verdict = _VERDICT.match(llm.generate(messages, replace(parameters, temperature=0)).text)
+        check = llm.generate(messages, replace(parameters, temperature=0))
     except BookRagError as exc:
         log_event(logger, "abstention check skipped", logging.WARNING, model=llm.model, reason=type(exc).__name__)
-        return reply
+        return reply, None
+    verdict = _VERDICT.match(check.text)
     if verdict is None:
         log_event(logger, "abstention check skipped", logging.WARNING, model=llm.model, reason="unreadable")
-        return reply
-    return replace(reply, insufficient_evidence=verdict.group(1).upper() == "NO")
+        return reply, check
+    return replace(reply, insufficient_evidence=verdict.group(1).upper() == "NO"), check
 
 
 class QuestionAnsweringService:
@@ -153,6 +180,38 @@ class QuestionAnsweringService:
         self._settings = settings
         self._retrieval = retrieval
         self._models = models
+
+    def label_of(self, provider: str) -> str:
+        return self._models.label_of(provider)
+
+    def origin_of(self, provider: str) -> str:
+        return self._models.origin_of(provider)
+
+    def answer_file(self, answer: Answer, note: str | None = None, author: str | None = None) -> AnswerFile | None:
+        """The answer as a Markdown file to download, made from the answer alone, as a summary's is,
+        or None when no model wrote it: nothing was retrieved, or, in an ensemble, every member
+        found nothing.
+
+        The file has left the tab behind, so it carries what the tab shows around the answer: the
+        question as its title, the sources it cites, which its numbers point to, and a closing note
+        naming the model that wrote it.
+
+        Args:
+            answer: the answer.
+            note: the closing note, in place of the one naming the model that wrote it.
+            author: a model to name at the end of the file's name too: a panel member's, whose
+                answer would otherwise have the final one's name.
+        """
+        if answer.generation is None:
+            return None
+        blocks = [f"# {' '.join(answer.question.split())}", answer.text.strip()]
+        if answer.citations:
+            sources = "\n".join(f"- [{citation.number}] {citation.reference}" for citation in answer.citations)
+            blocks.append(f"## Sources\n\n{sources}")
+        blocks += ["---", note or f"Written by `{answer.model}`, {self.origin_of(answer.provider)}."]
+        question = name_part(answer.question)
+        head = f"answer_{question}" if question else "answer"
+        return AnswerFile(file_name(head, [name_part(author)] if author else []), "\n\n".join(blocks) + "\n")
 
     def answer(
         self,
@@ -203,20 +262,51 @@ class QuestionAnsweringService:
         """
         started = perf_counter()
         sequence = self._models.sequence(model, fallbacks)
-        execution_id = new_execution_id()
-        result = self._retrieval.search(question, filters, retrieval_config)
+        result = self.search(question, filters, retrieval_config)
         yield result
+        yield from self.stream_from(result, sequence, question, language, started)
 
+    def search(
+        self, question: str, filters: RetrievalFilters, retrieval_config: RetrievalConfig | None = None
+    ) -> RetrievalResult:
+        """The search behind a question, which runs once whatever models answer it."""
+        return self._retrieval.search(question, filters, retrieval_config)
+
+    def stream_from(
+        self,
+        result: RetrievalResult,
+        sequence: Sequence[LLMProvider],
+        question: str,
+        language: str | None,
+        started: float,
+        execution_id: str | None = None,
+    ) -> Iterator[TextDelta | AttemptFailed | Answer]:
+        """Answer from a search already made: what stream() yields after it.
+
+        Args:
+            result: the search.
+            sequence: the models to ask, in order, until one answers.
+            question: what was asked.
+            language: the language to answer in. None means the question's.
+            started: when the request started, for the answer's total time.
+            execution_id: the request's, when it is an ensemble's, whose members logged under it; a
+                new one otherwise.
+
+        Raises:
+            As stream() does, but ModelChoiceError: the sequence is given.
+        """
+        execution_id = execution_id or new_execution_id()
+        frame = question_answering_messages(question, [], language)
         attempts: list[Attempt] = []
         for position, llm in enumerate(sequence, start=1):
-            passages = self._fit_in_context(llm, question, result.passages, language)
+            passages = self.fit_passages(llm, result.passages, frame)
             if not passages:
                 yield self._nothing_retrieved(question, result, llm, attempts, started)
                 return
             chunks = [passage.chunk for passage in passages]
             messages = question_answering_messages(question, chunks, language)
             try:
-                generation, reply = yield from self._reply(llm, question, messages, chunks)
+                generation, reply = yield from self.reply_stream(llm, question, messages, chunks)
             except BookRagError as exc:
                 last = position == len(sequence)
                 if (last and not attempts) or not (last or moves_on(exc)):
@@ -276,14 +366,23 @@ class QuestionAnsweringService:
             )
             return
 
-    def _reply(
+    def reply_stream(
         self, llm: LLMProvider, question: str, messages: Sequence[Message], chunks: Sequence[Chunk]
     ) -> Generator[TextDelta, None, tuple[Generation, Reply]]:
-        """Stream one model's reply through the marker and citation filters, then read it."""
+        """Stream one model's reply through the marker and citation filters, then read it, and check
+        it for an abstention in words when the model's profile asks.
+
+        Returns:
+            The generation, and the reply as read against the passages, numbered from 1 in `chunks`'
+            order.
+
+        Raises:
+            BookRagError: what the model raises, or GenerationError for a reply without text.
+        """
         generation: Generation | None = None
         marker = _MarkerFilter()
         citations = _CitationFilter()
-        for event in llm.stream(messages, self._parameters()):
+        for event in llm.stream(messages, self.parameters()):
             if isinstance(event, Generation):
                 generation = event
             elif visible := citations.feed(marker.feed(event.text)):
@@ -292,7 +391,7 @@ class QuestionAnsweringService:
             yield TextDelta(leftover)
 
         reply = read_reply(generation, chunks)
-        reply = check_abstention(llm, question, reply, self._parameters())
+        reply = check_abstention(llm, question, reply, self.parameters())
         assert generation is not None  # read_reply() raises without one
         return generation, reply
 
@@ -316,7 +415,8 @@ class QuestionAnsweringService:
             attempts=tuple(attempts),
         )
 
-    def _parameters(self) -> GenerationParameters:
+    def parameters(self) -> GenerationParameters:
+        """The question-answering task's parameters, which every model answering a question gets."""
         task = self._settings.generation.question_answering
         llm = self._settings.llm
         return GenerationParameters(
@@ -324,18 +424,27 @@ class QuestionAnsweringService:
             max_tokens=task.max_tokens or llm.max_tokens,
         )
 
-    def _fit_in_context(
-        self, llm: LLMProvider, question: str, passages: tuple[Passage, ...], language: str | None
+    def budget(self, llm: LLMProvider) -> int:
+        """The tokens a prompt may take in a model's window: its context, less the safety margin and
+        the reply's limit."""
+        margin = self._settings.generation.context.safety_margin
+        return int(llm.context_size() * (1 - margin)) - self.parameters().max_tokens
+
+    def fit_passages(
+        self, llm: LLMProvider, passages: Sequence[Passage], frame: Sequence[Message], reserve: int = 0
     ) -> list[Passage]:
         """Keep the best passages that fit the model's context, since Ollama silently cuts a prompt
         that doesn't.
 
         A cut prompt would still get an answer, from whatever text happened to survive.
+
+        Args:
+            llm: the model the prompt goes to.
+            passages: the candidates, best first.
+            frame: the prompt without its passages.
+            reserve: tokens to set aside besides the frame, such as the answers a synthesis adds.
         """
-        margin = self._settings.generation.context.safety_margin
-        budget = int(llm.context_size() * (1 - margin)) - self._parameters().max_tokens
-        frame = question_answering_messages(question, [], language)
-        budget -= sum(llm.count_tokens(message.content) for message in frame)
+        budget = self.budget(llm) - reserve - sum(llm.count_tokens(message.content) for message in frame)
 
         selected: list[Passage] = []
         for number, passage in enumerate(passages, start=1):
@@ -397,14 +506,16 @@ class _CitationFilter:
 
 
 def _usable_text(generation: Generation | None) -> str:
+    """The reply's text. A reply without text raises with its stats, whose tokens were billed."""
     if generation is None or not generation.text.strip():
-        reason = generation.stats.finish_reason if generation else None
-        if reason == FINISHED_BY_LENGTH:
+        stats = generation.stats if generation else None
+        if stats is not None and stats.finish_reason == FINISHED_BY_LENGTH:
             raise GenerationError(
                 "The model used its whole token limit on reasoning, without reaching an answer. "
-                "Raise max_tokens in config/generation.yaml."
+                "Raise max_tokens in config/generation.yaml.",
+                stats,
             )
-        raise GenerationError("The model finished without an answer.")
+        raise GenerationError("The model finished without an answer.", stats)
     return generation.text
 
 

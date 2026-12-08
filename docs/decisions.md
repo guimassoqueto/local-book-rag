@@ -261,7 +261,8 @@ moment it is clicked, and the cache sweep (Infrastructure) deletes it after 50 m
 summary read for an hour would download nothing, without a word. Made in the page, the file can't
 expire, and the click reaches no server. Once downloaded, the file has left the tab's report and a
 saved summary's JSON file behind, so it ends with a note naming the model that wrote it, and that
-one only: a summary is written by one model (Cloud models). The note is a closing line after a
+one only: a summary is written by one model (Cloud models). An ensemble's names its synthesizer and
+the members it drew on (Ensembles). The note is a closing line after a
 rule, not Markdown's footnote syntax, which some viewers show as written and which needs a marker
 in the text.
 
@@ -409,7 +410,9 @@ last.
 **A summary is written by one model.** When a step fails, the summary starts again from its first
 step with the next model, instead of finishing with another: a summary whose parts came from one
 model and whose final step from another would make its record false. The failed attempt's tokens
-are recorded too, since they were billed.
+are recorded too, since they were billed. An ensemble's summary departs from this, in the open: its
+members' summaries and its synthesis each come from one model, and its record names every one of
+them (Ensembles).
 
 **Only the sequence's models answer.** Anthropic's API can fall back to another model on its own,
 which its reference advises turning on for Claude Opus 5.5 and Sonnet 5.5. It stays off: it would
@@ -750,6 +753,325 @@ the SDK's own event, interaction, model and error types, so a release that chang
 provider reads fails `make test` when `make update` brings it. `Settings` changed again, with
 `cloud_profiles.gemini`, so a benchmark run records another `configuration_sha256` than one made
 before.
+
+## Ensembles
+
+`specs/013-llm-ensemble`: a panel of two or more models answers a question, or summarizes a chapter,
+each on its own, and a synthesizer outside the panel writes the final answer or summary from theirs.
+Opt-in twice: `ENSEMBLE_ENABLED` offers it, and each request picks it.
+
+**A panel and a synthesizer, in one round.** The owner asked for several models' answers and one
+that writes the final synthesis. Debate, where the members read each other's answers and answer
+again, multiplies every request by its rounds and lets a confident member pull the others its way;
+a judge that picks the best answer throws away what the others got right. One round, and a
+synthesis that keeps what the passages support from every answer, costs one request more than the
+panel, and leaves the members' answers as they wrote them, for the reader to compare.
+
+**The synthesizer reads the passages, and sits outside the panel.** It gets the same numbered
+passages as the members, so that it can check each claim against the passage cited, and leave out
+what no passage supports, however many answers say it: the answering prompt's rules, in its words,
+plus the drafts'. A model that judges text favors its own ("LLM Evaluators Recognize and Favor
+Their Own Generations", 2024), so the synthesizer is never a member. It also favors the answer it
+reads first ("Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena", 2023): the answers reach it
+under letters, in an order drawn for each request, without their models' names, and the order is
+recorded. Their lengths can't be hidden, so the benchmark's rows are read for it. A member's
+reasoning is never sent: it isn't part of its answer, and would multiply what is sent.
+
+**No score is shown.** Nothing scores, ranks or votes on the members' answers: a score from a model
+is a model's output, which the judges' story in Evaluation says not to trust unproven, and a rank
+would read as a verdict on the providers. Each member's answer is shown in its own accordion,
+closed under the final answer, for the reader to open.
+
+**Every member abstaining skips the synthesizer.** When every member that answered found nothing in
+the passages, a synthesis could only abstain too, or answer from what the members refused to claim.
+The answer is an abstention, with a fixed sentence, and the synthesizer isn't billed. The sentence
+is written in the language the members were asked to answer in, as the summaries' headings are
+(Generation): in English alone, it answered in English the five Portuguese questions of the
+benchmark on which both members abstained in Portuguese.
+
+**Failures.** A member that fails leaves the synthesis to the others: even one answer goes to the
+synthesizer, which still checks it against the passages. Every member failing leaves the request
+to the local model alone, through the single model's path, as a sequence's last model; when the
+local model was a member, the request ends with every failure listed, since asking it again would
+repeat what failed. A synthesizer that fails, or whose prompt doesn't fit its window, ends the
+request without a final answer, the members' answers standing: they are what the providers were
+paid for. A prompt is never cut to fit: Ollama would cut it without a word, and a cloud model would
+bill it.
+
+**One search, one list of passages.** The passages are fitted once, for every member and the
+synthesizer together, the synthesizer's budget setting aside every member's answer at its token
+limit, so that `[3]` means one passage everywhere. Fitting each model to its own window would let a
+number point at a passage another model never saw. The cost: a local model in the panel, or as
+the synthesizer, narrows every member's passages to its 8K window.
+
+**A summary from a synthesizer and several members.** It departs from `specs/008` FR-019, "a
+summary is written by one model", which keeps a summary's record true. An ensemble's record stays
+true another way: each member's summary is one model's whole summary, through `write()`, and the
+synthesis is one final step by the synthesizer, whose statements are cited by lookup as any
+summary's are. Its JSON file keeps today's keys, from the synthesis, and gains `ensemble`, naming
+the synthesizer, whether it read the chapter, and each member with its letter, outcome, steps and
+tokens. The members' summaries go to the synthesizer as their models wrote them, without lookup's
+citations and references, which quote the book; the chapter's text goes in when it fits beside them,
+and it is what's left out first. `reindex-all --regenerate-summaries` keeps a synthesis whichever
+model the synthesizer was: keeping only cloud providers' summaries would rewrite, with the local
+model alone, a synthesis by the local model of cloud members' summaries.
+
+**The single model's path doesn't move.** The ensemble runs the question-answering and
+summarization services' own steps, made public with no change in behavior (`fit_passages`,
+`reply_stream`, `stream_from`, `chapter`, `write`, `write_from`, `summarize_with`, `cite`, `kept`),
+and the existing tests of both services pass unchanged. A member is read exactly as a single model:
+the same prompt, filters, reader and reply check, the check going to the member's own provider.
+
+**The members run in threads, and share their provider's client.** Every provider is synchronous,
+so the members run in daemon threads, joined by a queue that the request's generator alone reads:
+an executor's threads are joined at exit, which would make an interrupted command wait for every
+member. A closed page stops only the generator, so a synthesizer not yet asked never is, while the
+members already asked run to their end and log their outcome, since they are billed. None of the
+SDKs says whether a client may be shared across threads, and each builds on `httpx2`, whose
+connection pool locks its own state, so members of one provider share its client. The integration
+case that runs two models of one provider as members at once was skipped on 2026-12-06: each
+provider's allow-list in `.env` held one model. Until it runs, a failure there would fall back to
+a client for each member, which changes how every provider is built.
+
+**Benchmarks measure local ensembles only.** A cloud model has no digest and no seed (Cloud
+models), so an ensemble variant names local models with a profile, and a cloud name is refused
+before the run starts. The run compares `gemma4:12b` and `qwen3.5:9b` answering, `gpt-oss:20b`
+synthesizing, with each of the three alone, every variant at a 16K window, the local synthesizer's
+8K being too small for two answers beside the passages. The decisive comparison is with
+`gpt_oss_20b`, the synthesizer alone, both written by the judge's own model; the comparisons with
+the members favor the ensemble through that model, and are read so. **The rule, fixed before the run**:
+the README may say the ensemble answers or summarizes better than `gpt_oss_20b` only when at least
+one of the kind's metrics is better, by a paired bootstrap interval that excludes zero, and none is
+worse. The run (`docs/benchmark-results.md`, Ensembles) found:
+- **Answers no better.** No metric was better. Language consistency was worse, all of it the
+  panel's abstention sentence, in English on five Portuguese questions; it is now written in the
+  members' language (Every member abstaining, above).
+- **Summaries better than `gpt_oss_20b`** in argument coverage and citation traceability, and worse
+  in nothing. They were no different from `gemma4:12b` alone: the gain is mostly gemma4's, on the
+  novel, carried through the synthesis, on six chapters.
+
+So the README claims nothing for answers, and says that the local ensemble summarized better than
+its synthesizer alone, with what that rests on.
+
+**The synthesis on the real models.** Before the stack, the integration tests ran each allowed
+cloud model, `claude-opus-5-5`, `gpt-6.2-sol` and `gemini-4-neon`, and `gpt-oss:20b`, as the
+synthesizer, on answers and summaries written for the test
+(`tests/integration/ensemble_cases.yaml`):
+- **Answers.** All four synthesized every case: two answers that agree, cited; an answer with a name
+  the passages lack, the name left out; an abstention beside a supported answer, answered; a
+  question in Portuguese, answered in Portuguese. No synthesis mentioned the drafts, every citation
+  resolved, and none stopped at its token limit: Opus wrote 102 to 185 tokens, reasoning included,
+  Neon 128 to 363, Sol 30 to 53, `gpt-oss` 59 to 141.
+- **Summaries.** All four kept the brief type's seven sections and wrote no citation of their own;
+  given two summaries that disagree on a year, without the chapter, each gave neither year. Neon
+  generated 2,226 tokens for a brief synthesis, most of them thinking, within the type's limit and
+  the profile's room for reasoning.
+- **End to end**, through the owner's panel, Opus and Sol answering and Neon synthesizing, a
+  question and a summary of the excerpt were synthesized as expected.
+- **The token estimate** of a synthesis prompt runs as for a single prompt: Claude counted 1.53 to
+  1.63 times the app's `o200k_base` estimate, Gemini 1.12 to 1.18, OpenAI 1.01 to 1.03, and
+  `gpt-oss`, through its own tokenizer, 1.09 to 1.19.
+- **No prompt changed** after these runs: `contracts/prompts.md`'s first wording passed every case.
+
+**The plan's own choices.** The settings are read like a provider's, apart from `Settings`, so
+neither a benchmark's configuration hash nor `config/` changes. Every rule of a choice, a
+combination of options included, is the service's (`PanelChoices.choose()`): the commands' parsers
+only parse, and the tabs only read their controls. The notice is built in the service, and follows
+every change in a tab, so a request goes only to the models it named. The Chat tab builds one
+place for each model offered, which a request fills in its panel's order, since Gradio needs its
+components when the page is built; with the flag off, nothing of the ensemble is built, and the page and its
+API are as before. A member's log event names its letter, known only once every member has ended:
+a request abandoned before then writes its members' events without one, from whichever thread ends
+last. The benchmark draws each answer's letters from `Random(f"{seed}:{question.id}")`, so that a
+run repeats.
+
+**Each member in an accordion, named for its model, with its own download.** Each member's answer
+first streamed into a Markdown box labelled with its model, and the members' summaries sat in one
+accordion, "The panel's summaries". The owner's check of the tabs found that no model was named:
+Gradio 6's Markdown draws no label, its frontend never reading `show_label`, and the unit tests,
+which read the label from the component, passed. So each member's answer or summary is in an
+accordion of its own, whose title Gradio does draw: the model, its provider and how it ended,
+`claude-opus-5-5 · Anthropic: answered in 23.4 s`. Closed is the default the owner asked for, so
+that the final answer, the one open, is what the tab shows first; the titles say, closed, which
+member is still writing, answered, found nothing or failed. An update names only what it changes,
+and Gradio sends only the arguments an update was given, so a member's end retitles its accordion
+without closing one the reader opened. Each member's answer or summary downloads on its own, beside
+the final one's, which stays the main button, as the owner asked: its file's name ends with the
+model's, so it can't overwrite the final one's, and its note says that the model wrote it as a
+member of the panel. When the synthesizer fails, the members' summaries are still offered: FR-025
+withheld only a summary that would pass for the final one, and a member's file says whose it is.
+The Chat tab had no download, so it gains one for the final answer. It is built only with the
+ensemble on, so that the tab is as before with the flag off. With the ensemble on, it also offers
+a single model's answer, since a button disabled after an answer would look broken. A file is
+offered only for an answer a model wrote: the fixed sentence of every member abstaining isn't one.
+Every file is made from the answer or the summary alone, by the service, and in the browser, as a
+summary's always was (Generation).
+
+**What the review against the spec changed.** `/speckit-converge`, run once the owner had checked
+the tabs, read the code against the spec and found what the unit tests had been written to:
+- **A member's summary is "stopped at its token limit" only when a step that wrote it was.** The
+  label counted every incomplete step, the claim check's included, which writes none of the
+  summary: the synthesizer would have been told to distrust a complete summary.
+- **A failed synthesis's tokens are reported and logged when they are known.** A summary's
+  finished steps were billed, so the report and the log carry them. An answer's synthesis that
+  broke before its end reports no tokens, so it records none. One that came back to its end without
+  text was billed too, and records its tokens since the fourth review (below).
+- **The tabs offer the synthesizers the service lists for a panel.** They used to work out
+  themselves that a member can't be the synthesizer: a second copy of a rule (Principle IV).
+- **Every startup refusal of a model's name lists the models offered,** a synthesizer setting
+  that names two models included: it used to stop before the models were known, without naming
+  either name. An `ENSEMBLE_ENABLED` that is neither true nor false names no model, so its refusal
+  says only that it takes either.
+- **A retrieval or performance experiment refuses an ensemble variant.** It asks no model to answer
+  or summarize, so the variant would run as a single model, or not at all, under a name that says
+  otherwise.
+
+**What the second review changed.** A second `/speckit-converge` found what the first had left:
+- **The Summarization tab's ensemble handler is a generator.** A summary whose page closed while
+  its members wrote still asked the synthesizer, and billed it. Measured on Gradio 6.32 with a
+  throwaway app and no model, a plain handler runs to its end after its page closes, and a
+  generator stops at its next yield. So the summary service yields its members' progress, and one
+  last line before the synthesizer is asked, and the tab yields at each. `summarize()` keeps its
+  shape for the command, which an interrupt stops at once.
+- **The benchmark counts the reply check.** gemma4 and qwen3.5 check each answer with a second
+  call, which their provider bills, and the rows counted only the answer: the recorded answer
+  costs of the ensemble and of those two models are lower bounds, said so in
+  `docs/benchmark-results.md`, rather than run again. A single variant's time stays its answer's,
+  as earlier runs recorded it.
+- **The tabs show only what the service says.** The Chat tab counted for itself the answers the
+  synthesizer got, and the rebuild's notice searched its report's lines for "(synthesized by "; the
+  service now says both (Principle IV). The members' accordions show once the service says they
+  are asked, so a search that found nothing never shows them writing, even for a moment.
+- **The logs name who spent what.** When the local model answers alone, the request's event logged
+  its tokens under the synthesizer's name: they are in the local model's own event, and the
+  request's are null. The local model's failure after the panel's was never logged, since it was
+  asked alone, with no earlier attempt in its sequence: it is, as a sequence's last failure is.
+- **No letters for a synthesis never sent.** A prompt too long for the synthesizer sends nothing,
+  so no member stands for a letter, in the answer, the summary or the log.
+- **A failed member's time is shown**, how long it was waited on, in its accordion, its Research
+  tab row and `ask`'s line.
+
+**What the third review changed.** A third `/speckit-converge` found no requirement missing, only
+failure paths that said less, or other, than what happened:
+- **A synthesis never sent has a reason of its own.** A prompt too long for the synthesizer read
+  "it rejected the request: the answers don't fit its context", as though its provider had seen
+  it. It fails as `too long` now, "…, so nothing was sent", a reason no provider raises. A single
+  model's sequence keeps its words, which `specs/008` set.
+- **A failed summary synthesis says whether the chapter went.** The notice can only say the
+  chapter's text may go, since it goes when it fits beside the summaries; the report said so
+  after a synthesis, but not after a failed one, whose provider may have had it. It does now.
+- **Every event of a request has one ID, and the synthesizer's attempt is logged on every path.**
+  The local model working alone logged under an ID of its own, and a failed synthesizer's reason
+  was nowhere in the logs. An answer whose page closed once the synthesizer was asked logged no
+  request at all, though that request was billed: `ensemble synthesis abandoned` says so. Measured
+  on Gradio 6.32 with a throwaway app, a closed page's generator is closed at once, its `finally`
+  run, so a closed Summarization page still logs its members.
+- **The benchmark keeps a failed row's tokens, and gives no letters to a synthesis never sent**,
+  as the app does. No recorded run had a failed row, so no figure changes.
+- **The Chat tab says the rest**: each failed member in every final status, an abstaining member's
+  invented numbers, which `ask` printed, and in the Research tab that no model was asked when
+  nothing was retrieved. The all-abstained sentence takes a language given to `ask` in any case, or
+  by its code, as the members were told to write in it.
+
+**What the fourth review changed.** A fourth `/speckit-converge` found less again, on rare failure
+paths and in the records:
+- **A reply that came back without text records its tokens.** A member or a synthesizer that
+  spent its whole limit on reasoning, the likeliest failure of a reasoning model writing the final
+  answer, was billed for that reply, but its attempt and its log events held nulls.
+  `GenerationError` now carries the reply's stats, and an ensemble's attempt and events keep its
+  tokens. A single model's attempt keeps none, as before. A summary already counted its failing
+  step's.
+- **The members' letters reach the log only once the synthesizer is asked.** They were written a
+  step earlier, so a page closed at the status that names the synthesizer logged letters for
+  answers or summaries that were never sent.
+- **Every member's event is written, whatever ends the request.** An unexpected error after the
+  panel and before the synthesis prompt, such as a tokenizer's, left them all unwritten, though
+  each member was billed.
+- **The Research tab shows the members' prompt only after an ensemble's answer.** With the
+  ensemble on, the accordion showed, empty, after a single model's answer.
+- **The records say what the code does.** The refusal of a panel without the ensemble lists no
+  model, and a closed page stops the synthesizer only when it hadn't been asked yet.
+
+**What the fifth review changed.** A fifth `/speckit-converge` found four gaps, all on failure
+paths or in the records:
+- **The views show what a reply without text spent.** The fourth review kept those tokens, but only
+  the logs had them. A failed member's box in the Chat tab, its Research tab row and `ask`'s line
+  give them now, as an answering member's do. The synthesizer's failure and each failed member's
+  line in the last status give them too, as a summary's failed attempt does. Unlike a summary's,
+  which counts only a cloud model's, they show for a local model too, since an answer's box gives
+  every model's tokens.
+- **The benchmark counts what a failure spent.** A member's reply without text, a synthesis's, and
+  a member's summary that failed after finished steps were stored as nothing, so their billed
+  tokens were missing from the member's fields and the row's totals. A single variant's failed
+  summary had null tokens, its error not saying what its steps spent. It is now written as a
+  member's is, through `ChapterSummarizer.write()` with a run of its own, so it counts alike and
+  the ensemble and its baselines compare. No recorded run had a failed row, so no figure changes.
+- **A member broken by a bug is logged.** The fourth review wrote every member's event when an
+  unexpected error ended the request after the panel. One raised inside a member's own task left
+  that member's event unwritten, though its request was sent. It is written now, `failed`, its
+  reason `unexpected error`, which no `FailureReason` names, never the error's text.
+- **The records say what the code does**: `ModelChoiceError`'s, `ChapterSummary`'s and
+  `SummaryFile`'s docstrings, `summarize --synthesizer`'s help in the interface contract,
+  `write()`'s signature in the services contract, and research R3 and R7.
+
+**What the sixth review changed.** A sixth `/speckit-converge` found three gaps, none in what a
+request does:
+- **An interrupted summary logs its synthesis.** A summary's synthesis yields nothing until it
+  ends, so no page can stop it midway, but Ctrl-C can stop `summarize --ensemble`. Once its
+  synthesizer was asked, the request then logged no end, though it was billed for its finished
+  steps. It logs `ensemble synthesis abandoned` now, as an answer does, with those steps' tokens
+  and the step it was in, which an answer's stream never gives.
+- **What the commands and the tab print on failure paths is tested.** The services' tests covered
+  every outcome, but nothing checked `ask` when every member abstained, whose sentence no model
+  streams and the command alone prints, or when the local model answered alone or failed too;
+  `summarize` with a failed member or the local model alone; or the tab's report and a member's
+  box when a summary step hit its token limit. The test for a failed member found the synthesis's
+  start line saying "from 1 summaries"; it says "from 1 summary" now.
+- **An ensemble row's time is its synthesis's**, as the code had it, and now the benchmark contract
+  and README say it: a member's run may be shared with the variant that runs its model alone, so
+  its time is its own `seconds`, and a row's `total_seconds` read across variants would show an
+  ensemble as faster than its baseline.
+
+**What the seventh review changed.** A seventh `/speckit-converge` read the design records that the
+earlier ones hadn't, and found only records that said what the code doesn't do. A panel's local
+model was said to be absent in a benchmark, which builds no panel: it is always there now, and the
+two checks for its absence, which could never be true, are gone. The validation guide quoted the
+English abstention sentence for a question asked in Portuguese, and gave a summary's report line
+the members' tokens, which their own lines give. The plan said `reindex-all`'s regeneration runs
+inside its journaled operation; it runs after, under the library lock, as on `main`, and whether it
+should be journaled is a question for its own bug (iss-0w9). The plan's file lists gained the five
+files the work changed beyond them.
+
+**On the stack.** On 2026-12-06 the branch's code ran in the app container beside `book_001`, with
+the owner's panel passed to each command (`quickstart.md` § 3 to § 5, § 7 and § 8):
+- **With the flag off nothing changed.** `doctor` printed what `main`'s had printed, except the GPU's
+  memory in use, which moves from one run to the next. `ask --ensemble` was refused, saying the
+  ensemble isn't enabled.
+- **Questions.** A question on chapter 9 was answered by Sol in 4.5 s and by Opus in 8.8 s. Neon
+  synthesized it in Portuguese, cited, in 38.8 s from the start. Its 1,892 generated tokens, mostly
+  thinking, took longer than both members.
+- **An abstention.** For a question the book doesn't answer, both members abstained. The request
+  ended with the fixed sentence in 20.7 s, and Neon was never asked.
+- **A summary.** Chapter 9's summary was synthesized from both members' summaries, with the
+  chapter's text, in 51.9 s, and saved: 27 statements cited and 1 without a source.
+  `reindex-all --regenerate-summaries` kept it, and both of its files' checksums were unchanged.
+- **Another panel.** `gpt-oss:20b` and Sol, with Opus synthesizing, were synthesized from both
+  answers. The notice set the local model apart and said that every member failing ends the
+  request.
+- **Refusals.** Each refusal ended the command with status 1: one member, a member twice, the
+  synthesizer in the panel, a model not offered, and a panel named without the ensemble. The panel
+  rules and a model not offered listed the models offered; a panel named without the ensemble said
+  only that it belongs to the ensemble, a mistake in the command rather than in the names. Each
+  startup error stopped the command too, naming its setting: `ENSEMBLE_ENABLED=maybe`, which says
+  it takes true or false, and one member and the synthesizer in the panel, which list the models
+  offered. The running app was untouched.
+- **Failures.** When a member's provider didn't know the model, the other member's answer was
+  synthesized alone. When the synthesizer failed, both answers were printed, but no final answer,
+  and the command ended with status 1.
+- **What was written.** There was no key in the logs or the library, and neither question's text in
+  the logs. On 2026-12-07, after a question to a panel whose Claude member didn't exist, a search
+  found no key in the logs, the library or the page Gradio serves, and in the logs no text of the
+  question, of either answer, or of 200 lines of the book.
 
 ## Library lifecycle
 

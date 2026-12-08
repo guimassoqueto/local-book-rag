@@ -9,6 +9,9 @@ from app.errors import AllModelsFailedError
 from app.generation.base import Attempt, AttemptFailed, GenerationStats, Message
 from app.generation.choices import ModelChoices, ModelOption
 from app.generation.citations import Citation
+from app.generation.ensemble import EnsembleOutcome, MemberOutcome
+from app.generation.ensemble_answers import EnsembleAnswer, MemberAnswer
+from app.generation.ensemble_summaries import EnsembleSummary, MemberSummary
 from app.generation.question_answering import Answer
 from app.generation.summarization import ChapterSummary
 from app.retrieval.base import Passage
@@ -316,6 +319,13 @@ def summary_report(summary: ChapterSummary, models: ModelChoices | None = None) 
     lines = [first]
     if models is not None:
         lines += [f"⚠️ {summary_attempt_line(attempt, models)}" for attempt in summary.attempts]
+    lines += _summary_warnings(summary)
+    return "\n\n".join(lines)
+
+
+def _summary_warnings(summary: ChapterSummary) -> list[str]:
+    """What the reader should distrust about a summary: what its steps lost, and what lookup found."""
+    lines = []
     lost = summary.chunks_total - summary.chunks_covered
     if lost:
         lines.append(f"⚠️ {_count(lost, 'chunk')} cut off by the token limit.")
@@ -327,7 +337,7 @@ def summary_report(summary: ChapterSummary, models: ModelChoices | None = None) 
         lines.append(f"⚠️ {statements} resembling no passage of the chapter: check those first.")
     if summary.verification:
         lines.append(f"**Claim check:** {summary.verification}")
-    return "\n\n".join(lines)
+    return lines
 
 
 def summary_attempt_line(attempt: Attempt, models: ModelChoices, separators: bool = True) -> str:
@@ -346,12 +356,35 @@ def summary_attempt_line(attempt: Attempt, models: ModelChoices, separators: boo
     return f"{line}."
 
 
+def answer_attempt_line(attempt: Attempt, models: ModelChoices, separators: bool = True) -> str:
+    """An ensemble answer's failed member or synthesizer, with the tokens its reply spent when it came
+    back without text, as a summary's failed attempt gives them: "<model> (<provider label>) failed:
+    <reason>, after reading 3,401 tokens and generating 802." Any other failure spent none that were
+    counted, and reads as `Attempt.describe` words it."""
+    line = attempt.describe(models.label_of(attempt.provider))
+    if attempt.prompt_tokens is None:
+        return line
+    read, generated = attempt.prompt_tokens, attempt.completion_tokens or 0
+    if separators:
+        return f"{line.removesuffix('.')}, after reading {read:,} tokens and generating {generated:,}."
+    return f"{line.removesuffix('.')}, after reading {read} tokens and generating {generated}."
+
+
+def kept_summaries_origin(report: ReindexReport) -> str:
+    """Who wrote the summaries a rebuild kept, as the report says: a cloud model, or also the
+    ensemble, whichever model its synthesizer was (specs/013-llm-ensemble, contracts/records.md)."""
+    if report.summaries_synthesized:
+        return "written by a cloud model or synthesized by the ensemble"
+    return "written by a cloud model"
+
+
 def kept_summaries_notice(report: ReindexReport) -> str:
     """The summaries that a rebuild left as a cloud model wrote them, or nothing (FR-023)."""
     if not report.summaries_kept:
         return ""
     return (
-        f"Kept as they were, written by a cloud model: {'; '.join(report.summaries_kept)}. Their references "
+        f"Kept as they were, {kept_summaries_origin(report)}: {'; '.join(report.summaries_kept)}. "
+        "Their references "
         "may name sections that the rebuild changed: summarize a chapter again to refresh its summary."
     )
 
@@ -548,3 +581,295 @@ def index_reset_line(elapsed: float) -> str:
 
 def everything_reset_line(elapsed: float) -> str:
     return f"Reset in {elapsed_text(elapsed)}. The library is empty."
+
+
+# The ensemble (specs/013-llm-ensemble, contracts/interface.md)
+
+WRITING = "Writing…"
+ALL_ABSTAINED_NOTE = "No member of the panel found an answer in the selected books."
+SYNTHESIS_CUT_OFF = "⚠️ The final answer stopped at its token limit: raise max_tokens in config/generation.yaml."
+
+
+def _and(items: Sequence[str]) -> str:
+    """Items as a sentence lists them: `a`, `a and b`, `a, b and c`."""
+    if len(items) < 2:
+        return "".join(items)
+    return f"{', '.join(items[:-1])} and {items[-1]}"
+
+
+def _named_option(option: ModelOption) -> str:
+    return f"{option.name} ({option.provider_label})"
+
+
+def ensemble_found_status(count: int, members: Sequence[ModelOption]) -> str:
+    """The Chat tab's status line once the passages are found: the members asked."""
+    return f"Found {count} passages. Asking {_and([_named_option(option) for option in members])}…"
+
+
+def member_end_line(member: MemberAnswer, models: ModelChoices) -> str:
+    """A member's end, as the Chat tab's status and `ask` say it: answered, found nothing, or failed."""
+    label = models.label_of(member.provider)
+    if member.failure is not None:
+        return member.failure.describe(label)
+    if member.outcome is MemberOutcome.ABSTAINED:
+        return f"{member.model} ({label}) found no answer in the passages."
+    return f"{member.model} ({label}) answered in {member.seconds:.1f} s."
+
+
+def member_end_status(member: MemberAnswer, waiting: Sequence[ModelOption], models: ModelChoices) -> str:
+    """The Chat tab's status line when a member ends, and the members still writing."""
+    line = member_end_line(member, models)
+    if member.failure is not None:
+        line = f"⚠️ {line}"
+    if waiting:
+        line += f" Waiting for {_and([_named_option(option) for option in waiting])}…"
+    return line
+
+
+def final_started_status(model: str, label: str, synthesis: bool, answers: int) -> str:
+    """The Chat tab's status line when the final answer starts: the synthesis, or the local model alone."""
+    if synthesis:
+        return f"{model} ({label}) is writing the final answer from {_count(answers, 'answer')}…"
+    return f"⚠️ Every member failed. {model} is answering alone, locally…"
+
+
+def final_started_line(model: str, label: str, synthesis: bool) -> str:
+    """`ask`'s line when the final answer starts: the synthesis, or the local model alone."""
+    if synthesis:
+        return f"{model} ({label}) writes the final answer."
+    return f"Every member failed: {model} answers alone, locally."
+
+
+def member_writing_title(option: ModelOption) -> str:
+    """A member's accordion title while it writes: closed, the accordion shows no more than this."""
+    return f"{option_label(option)}: writing…"
+
+
+def _member_name(model: str, provider: str, models: ModelChoices) -> str:
+    return f"{model} · {models.label_of(provider)}"
+
+
+def member_title(member: MemberAnswer, models: ModelChoices) -> str:
+    """A member's accordion title once it ended: its model and how it ended. It scores and ranks
+    nothing (FR-017)."""
+    name = _member_name(member.model, member.provider, models)
+    if member.answer is None:
+        return f"⚠️ {name}: failed"
+    if member.outcome is MemberOutcome.ABSTAINED:
+        return f"{name}: found no answer"
+    return f"{name}: answered in {member.seconds:.1f} s"
+
+
+def member_summary_title(member: MemberSummary, models: ModelChoices) -> str:
+    """A member's accordion title in the Summarization tab: its model and how it ended."""
+    name = _member_name(member.model, member.provider, models)
+    if member.summary is None:
+        return f"⚠️ {name}: failed"
+    return f"{name}: summarized in {member.seconds:.0f} s"
+
+
+def member_box(member: MemberAnswer) -> str:
+    """A member's box once it ended: its answer and what follows it, or why it failed. It scores and
+    ranks nothing (FR-017)."""
+    if member.answer is None:
+        failure = member.failure
+        reason = failure.reason.describe(failure.detail) if failure else "it gave no answer"
+        # How long it was waited on, as an answer's box says its time (FR-015).
+        failed = f"⚠️ Failed after {member.seconds:.1f} s: {reason}."
+        if failure is not None and failure.prompt_tokens is not None:
+            # Its reply came back without text, and spent its tokens all the same: an answer's box gives them.
+            return f"{failed}\n\n{failure.prompt_tokens:,} tokens read, {failure.completion_tokens or 0:,} generated"
+        return failed
+    answer = member.answer
+    parts = [answer.text]
+    if answer.generation is not None and answer.generation.stats.finish_reason == "length":
+        parts.append("⚠️ Stopped at its token limit.")
+    if member.outcome is MemberOutcome.ABSTAINED:
+        # The sources it cited, if any, the numbers it invented, and its time and tokens below, as `ask`
+        # prints them (FR-015).
+        cited = [f"- **[{citation.number}]** {citation.reference}" for citation in answer.citations]
+        parts += ["Found no answer in the passages.", "\n".join(cited)]
+        if answer.invented_citations:
+            numbers = ", ".join(str(number) for number in answer.invented_citations)
+            parts.append(f"⚠️ The model cited sources that don't exist: {numbers}.")
+    else:
+        parts.append(sources_markdown(answer))
+    if answer.generation is not None:
+        stats = answer.generation.stats
+        parts.append(
+            f"{member.seconds:.1f} s · {stats.prompt_tokens:,} tokens read, {stats.completion_tokens:,} generated"
+        )
+    return "\n\n".join(part for part in parts if part)
+
+
+def ensemble_status(answer: EnsembleAnswer, models: ModelChoices) -> str:
+    """The Chat tab's last status line for an ensemble's answer, by its outcome."""
+    synthesizer = f"{answer.synthesizer} ({models.label_of(answer.synthesizer_provider)})"
+    final = answer.final
+    failed = [f"⚠️ {answer_attempt_line(member.failure, models)}" for member in answer.members if member.failure]
+    # A failed member is said in every outcome's last status, as the Summarization report says it, with
+    # the tokens its reply spent when it came back without text (FR-023).
+    if answer.outcome is EnsembleOutcome.SYNTHESIZER_FAILED and answer.synthesizer_failure is not None:
+        failure = answer_attempt_line(answer.synthesizer_failure, models)
+        return "\n\n".join([f"⚠️ {failure} The members' answers are below; no final answer was written.", *failed])
+    if answer.outcome is EnsembleOutcome.ALL_ABSTAINED:
+        abstained = (
+            f"No member found the answer in the passages, so {synthesizer} wasn't asked. "
+            f"In **{answer.total_seconds:.1f} s**"
+        )
+        return "\n\n".join([abstained, *failed])
+    if final is None or answer.outcome is EnsembleOutcome.NOTHING_RETRIEVED:
+        return timing_markdown(final, models) if final is not None else ""
+    timing = f"in **{answer.total_seconds:.1f} s**"
+    if final.generation is not None:
+        stats = final.generation.stats
+        timing = f"{timing} · {stats.completion_tokens} tokens at {stats.tokens_per_second:.0f} tokens/s"
+    if answer.outcome is EnsembleOutcome.LOCAL_ALONE:
+        lines = [f"Answered by {final.model} ({models.label_of(final.provider)}) {timing}", *failed]
+    else:
+        lines = [f"Synthesized by {synthesizer} from {_count(len(answer.order), 'answer')} {timing}", *failed]
+        if final.generation is not None and final.generation.stats.finish_reason == "length":
+            lines.append(SYNTHESIS_CUT_OFF)
+    return "\n\n".join(lines)
+
+
+def ensemble_sources_markdown(answer: EnsembleAnswer) -> str:
+    """The sources under the main box: the final answer's, as a single answer's are listed."""
+    if answer.outcome is EnsembleOutcome.ALL_ABSTAINED:
+        return ALL_ABSTAINED_NOTE
+    return sources_markdown(answer.final) if answer.final is not None else ""
+
+
+def ensemble_passages_markdown(answer: EnsembleAnswer) -> str:
+    """The passages the final answer was given, or, without one, those the members were."""
+    if answer.final is not None and answer.final.passages:
+        return passages_markdown(answer.final.passages, answer.final.citations)
+    return passages_markdown(answer.passages, ())
+
+
+def ensemble_run_markdown(answer: EnsembleAnswer, embedding: str, reranker: str, models: ModelChoices) -> str:
+    """Report an ensemble's question: who wrote the final answer, each member, then the rest as today
+    (FR-026). Nothing scores or ranks a member (FR-017)."""
+    synthesizer = f"`{answer.synthesizer}` ({models.label_of(answer.synthesizer_provider)})"
+    final = answer.final
+    if answer.outcome is EnsembleOutcome.SYNTHESIZED:
+        llm = f"{synthesizer}, from the panel's answers"
+    elif answer.outcome is EnsembleOutcome.ALL_ABSTAINED:
+        llm = f"none: every member found no answer, so `{answer.synthesizer}` wasn't asked"
+    elif answer.outcome is EnsembleOutcome.SYNTHESIZER_FAILED and answer.synthesizer_failure is not None:
+        failure = answer.synthesizer_failure
+        llm = f"{synthesizer} failed: {failure.reason.describe(failure.detail)}"
+        if failure.prompt_tokens is not None:
+            llm += f", {failure.prompt_tokens} + {failure.completion_tokens or 0} tokens"
+    elif answer.outcome is EnsembleOutcome.LOCAL_ALONE and final is not None:
+        llm = f"`{final.model}`, alone, after every member failed"
+    elif answer.outcome is EnsembleOutcome.NOTHING_RETRIEVED:
+        # Said, not left to the synthesizer's name, which would read as the model that answered (FR-026).
+        found = "no passage fitted" if answer.retrieval.passages else "nothing was retrieved"
+        llm = f"none: {found}, so no model was asked"
+    else:
+        llm = f"`{answer.synthesizer}`"
+    lines = ["| Measure | Value |", "| --- | --- |", f"| LLM | {llm} |"]
+    for member in answer.members:
+        letter = answer.letter_of(member.index)
+        name = f"`{member.model}` ({models.label_of(member.provider)})"
+        if (failure := member.failure) is not None:
+            what = f"failed after {member.seconds:.1f} s: {failure.reason.describe(failure.detail)}"
+            if failure.prompt_tokens is not None:
+                # Its reply came back without text: the tokens it spent, as an answer's row gives them.
+                what += f", {failure.prompt_tokens} + {failure.completion_tokens or 0} tokens"
+        else:
+            what = f"{member.outcome.value}, {member.seconds:.1f} s"
+            if member.answer is not None and member.answer.generation is not None:
+                stats = member.answer.generation.stats
+                what += f", {stats.prompt_tokens} + {stats.completion_tokens} tokens"
+        lines.append(f"| Member{f' {letter}' if letter else ''} | {name}: {what} |")
+    retrieval = answer.retrieval
+    passages = final.passages if final is not None and final.passages else answer.passages
+    lines += [
+        f"| Embedding model | `{embedding}` |",
+        f"| Reranker | `{reranker}` |",
+        f"| Candidates retrieved | {len(retrieval.candidates)} |",
+        f"| Passages in the context | {len(passages)} of {len(retrieval.passages)} selected |",
+        f"| Retrieval | {retrieval.retrieval_seconds:.2f} s |",
+        f"| Reranking | {retrieval.rerank_seconds:.2f} s |",
+    ]
+    if final is not None and final.generation is not None:
+        lines.extend(_generation_rows(final.generation.stats, measured_by_app=models.is_cloud_provider(final.provider)))
+    lines.append(f"| Total | {answer.total_seconds:.2f} s |")
+    return "\n".join(lines)
+
+
+def ensemble_context(answer: EnsembleAnswer) -> Sequence[Message]:
+    """The final context, as sent: the synthesis prompt, or the local model's when it answered alone."""
+    if answer.synthesis_messages:
+        return answer.synthesis_messages
+    return answer.final.messages if answer.final is not None else ()
+
+
+def members_prompt(answer: EnsembleAnswer) -> Sequence[Message]:
+    """The prompt every member got, one and the same, even when every member failed (FR-026)."""
+    return answer.member_messages
+
+
+def ensemble_score_rows(answer: EnsembleAnswer) -> list[list[object]]:
+    """The search's candidates, "In context" marking the final context's passages: the local model's
+    own, fitted to its window, when it answered alone, and otherwise the ones everyone got (FR-026)."""
+    alone = answer.outcome is EnsembleOutcome.LOCAL_ALONE and answer.final is not None
+    return score_rows(answer.final if alone else answer)  # type: ignore[arg-type]
+
+
+def sent_to(summary: EnsembleSummary) -> str:
+    """What a synthesizer that failed was asked with, for the report to say whether the chapter's
+    text went (FR-009, FR-021); empty when it wasn't asked, which its failure says."""
+    if not summary.synthesizer_asked:
+        return ""
+    if summary.read_chapter:
+        return "It was asked with the members' summaries and the chapter's text."
+    return "It was asked with the members' summaries, without the chapter's text, which didn't fit."
+
+
+def ensemble_summary_report(summary: EnsembleSummary, models: ModelChoices) -> str:
+    """Say how an ensemble's summary was made, and what the reader should distrust about it
+    (contracts/interface.md, "The Summarization tab"): the synthesis, or the local model's summary
+    after every member failed, or the synthesizer's failure; then a line per failed member."""
+    final = summary.final
+    failed = [f"⚠️ {summary_attempt_line(member.failure, models)}" for member in summary.members if member.failure]
+    synthesizer = f"{summary.synthesizer} ({models.label_of(summary.synthesizer_provider)})"
+    if summary.outcome is EnsembleOutcome.SYNTHESIZER_FAILED and summary.synthesizer_failure is not None:
+        # Its step and the tokens it spent, which were billed, as a failed member's line gives them, and
+        # whether the chapter's text went with what it was sent (FR-009, FR-021).
+        line = " ".join(
+            part for part in (summary_attempt_line(summary.synthesizer_failure, models), sent_to(summary)) if part
+        )
+        return "\n\n".join(
+            [
+                f"⚠️ {line} The members' summaries are below; no final summary was written, so there is "
+                "nothing to download.",
+                *failed,
+            ]
+        )
+    if final is None:
+        return "\n\n".join(failed)
+    if summary.outcome is EnsembleOutcome.LOCAL_ALONE:
+        # Said in the report that stays, not only in the progress (FR-024).
+        alone = f"⚠️ Every member failed, so `{final.model}` summarized the chapter alone, locally."
+        return "\n\n".join([alone, summary_report(final, models), *failed])
+    chapter = "with the chapter's text" if summary.read_chapter else "without the chapter's text, which didn't fit"
+    first = (
+        f"Synthesized by {synthesizer} from {len(summary.order)} summar{'y' if len(summary.order) == 1 else 'ies'}, "
+        f"{chapter}, in {_count(final.steps, 'step')} and {summary.total_seconds:.0f} s. "
+        f"Cites {_count(len(final.citations), 'passage')}."
+    )
+    if models.is_cloud_provider(final.provider):
+        first += f" Read {final.prompt_tokens:,} tokens and generated {final.completion_tokens:,}."
+    return "\n\n".join([first, *_summary_warnings(final), *failed])
+
+
+def member_summary_box(member: MemberSummary, models: ModelChoices) -> str:
+    """A member's part, in its accordion under the final summary: its report line, as a single
+    model's summary report reads, and its whole summary, with its own citations; or why it failed."""
+    if member.summary is None or member.failure is not None:
+        failure = member.failure
+        return f"⚠️ {summary_attempt_line(failure, models)}" if failure else "⚠️ Failed."
+    return f"{summary_report(member.summary, models)}\n\n{member.summary.text}"

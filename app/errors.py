@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 
-from app.generation.base import Attempt, FailureReason
+from app.generation.base import Attempt, FailureReason, GenerationStats
 
 
 class BookRagError(Exception):
@@ -62,11 +62,33 @@ class NothingToSearchError(BookRagError):
 
 
 class GenerationError(BookRagError):
-    """The model finished without a usable answer."""
+    """The model finished without a usable answer.
+
+    Attributes:
+        stats: the reply's, when it came back to its end without usable text, its whole limit spent
+            on reasoning, say: its tokens were billed all the same (specs/013-llm-ensemble, FR-034).
+            None otherwise.
+    """
+
+    def __init__(self, message: str, stats: GenerationStats | None = None) -> None:
+        super().__init__(message)
+        self.stats = stats
+
+
+class PromptTooLongError(BookRagError):
+    """A prompt doesn't fit its model's window, so it isn't sent: Ollama would cut it without a word.
+
+    A synthesis whose answers or summaries don't fit fails this way, its attempt's reason `too
+    long`, never worded as a request its provider rejected: nothing was sent (specs/013-llm-ensemble,
+    research.md R4, FR-025).
+    """
 
 
 class ModelChoiceError(BookRagError):
-    """A request named models that can't make a sequence. The message lists the models offered."""
+    """A request named models that can't make a sequence, or a panel that breaks a rule. A refusal of
+    the models named lists the models offered; one of the request's shape doesn't, since no model
+    offered would mend it: the ensemble asked for while it is off, a panel or a synthesizer named
+    without it, or a model or fallbacks named with it (specs/013-llm-ensemble, PanelChoices.choose())."""
 
 
 class ModelFailedError(BookRagError):

@@ -12,8 +12,7 @@ This works the same for every model.
 
 import logging
 import re
-import unicodedata
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from time import perf_counter
 from typing import Any, Protocol
@@ -30,6 +29,7 @@ from app.generation.base import (
 )
 from app.generation.choices import ModelChoices, failed_attempt, moves_on
 from app.generation.citations import Citation, citation_for
+from app.generation.downloads import file_name, name_part
 from app.generation.prompts import (
     collapse_messages,
     final_summary_messages,
@@ -46,6 +46,7 @@ logger = get_logger("generation.summaries")
 
 _BOLD_HEADING = re.compile(r"^\s*\*\*\s*(#{1,6}\s[^*\n]+?)\s*\*\*[ \t]*(.*)$", re.MULTILINE)
 _REFERENCES = "\n\n## References\n\n"
+_LOOKUP_CITATION = re.compile(r" \[\d+\]")  # what cite() appends to a statement
 _COLLAPSE_FAN_IN = 3  # merging everything at once would squeeze a long chapter into one reply
 _PARTS_SEPARATOR = "\n\n---\n\n"
 _MAP_INPUT_RATIO = 4  # how many tokens of text a reply of one token can do justice to
@@ -54,9 +55,6 @@ _MIN_PARTIAL_WORDS = 150  # below this, a part can't say anything: better to com
 _MERGE_LIMIT_RATIO = 2  # models overrun word targets, and a merge cut off at the limit gains nothing
 _MIN_ROUND_SHRINK = 0.9  # what a round of merges has to leave, at most, of what it was given
 _MIN_STATEMENT_WORDS = 5  # shorter lines are labels, with nothing to look up
-# A downloaded summary's name leaves room for its folder: Windows' paths stop at 260 characters by
-# default, and most file systems take 255 bytes for a name.
-_FILE_NAME_LIMIT = 100
 
 
 class SourceLocator(Protocol):
@@ -80,8 +78,11 @@ class ChapterSummary:
         citations: the sources it cites.
         chunks_total: the chunks in the chapter.
         chunks_covered: the chunks in steps that finished, rather than being cut off by their
-            token limit and losing the end of what they were given.
-        strategy: direct, when the chapter fit in the context, or map_reduce.
+            token limit and losing the end of what they were given. An ensemble's synthesis covers
+            the whole chapter when its synthesizer read it, and otherwise what the member that covered
+            most did (specs/013-llm-ensemble).
+        strategy: direct, when the chapter fit in the context, map_reduce, or synthesis, for an
+            ensemble's final summary, written from its members' (specs/013-llm-ensemble).
         statements: the statements looked up.
         statements_without_source: those close to no passage of the chapter, which is where to
             look first for anything the model added.
@@ -94,6 +95,8 @@ class ChapterSummary:
         attempts: the models that failed before it, each with the tokens of the steps it finished.
         prompt_tokens: the tokens its steps read, added up.
         completion_tokens: the tokens its steps generated, reasoning included, added up.
+        verification_cut_off: whether the claim check's step stopped at its token limit. It counts in
+            incomplete_steps, but cut none of the summary's text.
     """
 
     book_id: str
@@ -118,6 +121,7 @@ class ChapterSummary:
     attempts: tuple[Attempt, ...] = ()
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    verification_cut_off: bool = False
 
 
 @dataclass(frozen=True)
@@ -125,9 +129,12 @@ class SummaryFile:
     """A summary as a Markdown file of its own, which the Summarization tab downloads.
 
     Attributes:
-        name: the file's name, with `.md`: the book, the chapter, the type and the language asked for.
+        name: the file's name, with `.md`: the book, the chapter, the type and the language asked for,
+            and for a member of an ensemble's panel its model, so that its summary isn't named as the
+            final one (specs/013-llm-ensemble).
         text: a title naming the book and the chapter, a line naming the type, the summary as the tab
-            shows it, and a closing note naming the model that wrote it.
+            shows it, and a closing note naming the model that wrote it, or, for an ensemble's, the
+            note it gives: the synthesizer and the members it drew on, or a member's role.
     """
 
     name: str
@@ -156,9 +163,13 @@ class ChapterSummarizer:
     def summary_types(self) -> list[str]:
         return list(self._config.types)
 
-    def cloud_written(self, provider: str | None) -> bool:
-        """Whether a saved summary's provider is a cloud one, configured now or not."""
-        return self._models.is_cloud_provider(provider)
+    def kept(self, metadata: Mapping[str, Any]) -> bool:
+        """Whether a saved summary stays as it is when the library is rebuilt: one that a cloud
+        provider wrote, configured now or not, or an ensemble's synthesis, whichever model the
+        synthesizer was (specs/013-llm-ensemble, research.md R9). Only the local model writes again,
+        and it would rewrite either alone."""
+        ensemble = metadata.get("ensemble") or {}
+        return self._models.is_cloud_provider(metadata.get("provider")) or ensemble.get("outcome") == "synthesized"
 
     def label_of(self, provider: str) -> str:
         return self._models.label_of(provider)
@@ -196,23 +207,30 @@ class ChapterSummarizer:
         """
         sequence = self._models.sequence(model, fallbacks)
         with operation(logger, "summarize_chapter", book_id=book_id, chapter=chapter_number, model=sequence[0].model):
-            return self._summarize(book_id, chapter_number, summary_type, language, on_progress, sequence)
+            started = perf_counter()
+            report = on_progress or (lambda message: None)
+            self.style_of(summary_type)
+            book, chunks = self.chapter(book_id, chapter_number)
+            return self.summarize_with(sequence, book, chunks, summary_type, language, report, started)
 
-    def _summarize(
-        self,
-        book_id: str,
-        chapter_number: int,
-        summary_type: str,
-        language: str | None,
-        on_progress: Callable[[str], None] | None,
-        sequence: Sequence[LLMProvider],
-    ) -> ChapterSummary:
-        started = perf_counter()
-        report = on_progress or (lambda message: None)
+    def style_of(self, summary_type: str) -> SummaryTypeConfig:
+        """A summary type's settings.
+
+        Raises:
+            ConfigurationError: the summary type doesn't exist.
+        """
         style = self._config.types.get(summary_type)
         if style is None:
             raise ConfigurationError(f"There is no summary type '{summary_type}'. Options: {self.summary_types()}.")
+        return style
 
+    def chapter(self, book_id: str, chapter_number: int) -> tuple[Book, list[Chunk]]:
+        """A book, and its chapter's chunks in their order.
+
+        Raises:
+            BookNotFoundError: there is no such book.
+            ChapterNotFoundError: the book has no such chapter.
+        """
         book = self._catalog.get(book_id)
         chunks = sorted(
             (
@@ -224,12 +242,40 @@ class ChapterSummarizer:
         )
         if not chunks:
             raise ChapterNotFoundError(f"{book_id} has no chapter {chapter_number}.")
+        return book, chunks
 
+    def summarize_with(
+        self,
+        sequence: Sequence[LLMProvider],
+        book: Book,
+        chunks: list[Chunk],
+        summary_type: str,
+        language: str | None,
+        report: Callable[[str], None],
+        started: float | None = None,
+    ) -> ChapterSummary:
+        """A chapter's summary by the first model of the sequence that finishes one: each makes the
+        whole summary, and starts again from the first step when the one before it failed (FR-019).
+
+        Args:
+            sequence: the models, in order.
+            book: the book.
+            chunks: its chapter's chunks, in their order.
+            summary_type: one of summary_types().
+            language: the language to write in. None means the book's.
+            report: told what is happening, failures included.
+            started: when the request started, for the summary's total time; now when not given.
+
+        Raises:
+            AllModelsFailedError: the last model failed after other models did.
+            BookRagError: the only model failed, with its own error.
+        """
+        started = perf_counter() if started is None else started
         attempts: list[Attempt] = []
         for position, llm in enumerate(sequence, start=1):
-            run = _Run(llm, book.language, language, chunks[0].chapter_title)
+            run = SummaryRun(llm, book.language, language, chunks[0].chapter_title)
             try:
-                summary = self._write(run, book, chunks, summary_type, style, report)
+                summary = self.write(run, book, chunks, summary_type, report)
             except BookRagError as exc:
                 last = position == len(sequence)
                 if (last and not attempts) or not (last or moves_on(exc)):
@@ -271,19 +317,27 @@ class ChapterSummarizer:
             return replace(summary, attempts=tuple(attempts), total_seconds=perf_counter() - started)
         raise AssertionError("a sequence always ends with the local model")
 
-    def _write(
+    def write(
         self,
-        run: "_Run",
+        run: "SummaryRun",
         book: Book,
         chunks: list[Chunk],
         summary_type: str,
-        style: SummaryTypeConfig,
         report: Callable[[str], None],
     ) -> ChapterSummary:
-        """One model's whole summary: its budgets, counts and steps are the run's model's."""
-        book_id, chapter_number, language = book.book_id, chunks[0].chapter_number, run.language
+        """One model's whole summary: its budgets, counts and steps are the run's model's.
+
+        The run keeps its counts when a step fails, since what the steps before it read and wrote
+        was billed.
+
+        Raises:
+            ConfigurationError: the summary type doesn't exist.
+            BookRagError: what the model raises at a step, or GenerationError for a step without text.
+        """
+        style = self.style_of(summary_type)
+        language = run.language
         sources = [chunk.text for chunk in chunks]
-        final_tokens = style.max_tokens or self._config.max_tokens or self._llm_defaults.max_tokens
+        final_tokens = self.final_limit(summary_type)
 
         def final_messages(material: str) -> list[Message]:
             return final_summary_messages(
@@ -305,11 +359,27 @@ class ChapterSummarizer:
             material = self._collapse(run, partials, final_budget, report)
 
         report("Writing the final summary")
-        final = run.step(final_messages(material), self._parameters(final_tokens))
+        return self.write_from(run, book, chunks, summary_type, final_messages(material), strategy, report)
+
+    def write_from(
+        self,
+        run: "SummaryRun",
+        book: Book,
+        chunks: list[Chunk],
+        summary_type: str,
+        messages: Sequence[Message],
+        strategy: str,
+        report: Callable[[str], None],
+    ) -> ChapterSummary:
+        """A summary's last steps, from its final prompt: the final step, at the type's final limit;
+        its headings cleaned; its statements cited by lookup, with their references; and the claim
+        check, when it is on. An ensemble's synthesis ends this way too (research.md R8)."""
+        chapter_number = chunks[0].chapter_number
+        final = run.step(messages, self._parameters(self.final_limit(summary_type)))
 
         report("Finding the sources of each statement")
         text = _clean_headings(final.text)
-        cited_text, citations, statements, unsourced = self._cite(text, book_id, chapter_number, chunks)
+        cited_text, citations, statements, unsourced = self.cite(text, book.book_id, chapter_number, chunks)
 
         verification = None
         if self._config.verify_claims and citations:
@@ -317,12 +387,12 @@ class ChapterSummarizer:
             verification = self._verify(run, final.text, citations, chunks)
 
         return ChapterSummary(
-            book_id=book_id,
+            book_id=book.book_id,
             book_title=book.title,
             chapter_number=chapter_number,
             chapter_title=run.chapter,
             summary_type=summary_type,
-            language=language,
+            language=run.language,
             text=_with_references(cited_text, citations),
             citations=tuple(citations),
             chunks_total=len(chunks),
@@ -332,6 +402,7 @@ class ChapterSummarizer:
             statements_without_source=unsourced,
             steps=run.steps,
             incomplete_steps=run.incomplete_steps,
+            verification_cut_off=run.verification_cut_off,
             verification=verification,
             model=final.stats.model,
             total_seconds=0.0,
@@ -340,11 +411,15 @@ class ChapterSummarizer:
             completion_tokens=run.completion_tokens,
         )
 
-    def save(self, summary: ChapterSummary) -> str:
+    def save(self, summary: ChapterSummary, extra: Mapping[str, Any] | None = None) -> str:
         """Keep a summary with the book's other derived data, and return where it went.
 
         Its JSON file records the provider and the failed attempts always, and the tokens of a
         cloud model's attempts, which were billed (FR-022).
+
+        Args:
+            summary: the summary.
+            extra: keys the record gains, such as an ensemble's (specs/013-llm-ensemble).
         """
         name = f"chapter_{summary.chapter_number:02d}_{summary.summary_type}"
         metadata: dict[str, Any] = {
@@ -366,7 +441,18 @@ class ChapterSummarizer:
         }
         if self._models.is_cloud_provider(summary.provider):
             metadata["tokens"] = {"read": summary.prompt_tokens, "generated": summary.completion_tokens}
+        metadata.update(extra or {})
         return str(self._documents.save(summary.book_id, name, summary.text, metadata))
+
+    def attempt_record(self, attempt: Attempt) -> dict[str, Any]:
+        """A failed attempt as a summary's record keeps it: a cloud model's with its tokens."""
+        return self._attempt_record(attempt)
+
+    def tokens_record(self, provider: str, prompt_tokens: int, completion_tokens: int) -> dict[str, Any]:
+        """A model's tokens as a summary's record keeps them: a cloud model's only, which were billed."""
+        if not self._models.is_cloud_provider(provider):
+            return {}
+        return {"tokens": {"read": prompt_tokens, "generated": completion_tokens}}
 
     def _attempt_record(self, attempt: Attempt) -> dict[str, Any]:
         record: dict[str, Any] = {
@@ -380,32 +466,50 @@ class ChapterSummarizer:
             record["tokens"] = {"read": attempt.prompt_tokens, "generated": attempt.completion_tokens}
         return record
 
-    def summary_file(self, summary: ChapterSummary) -> SummaryFile:
+    def summary_file(self, summary: ChapterSummary, note: str | None = None, author: str | None = None) -> SummaryFile:
         """The summary as a Markdown file to download, made from the summary alone.
 
         It reads no book, no chunk and no model, and writes nothing. Once downloaded, the file has
         left the tab's report behind, so its closing note names the model that wrote it, after a
         rule, which reads as a footnote in every viewer. It names only that model: a summary is
-        written by one model, which starts again from the first step when another fails.
+        written by one model, which starts again from the first step when another fails. An
+        ensemble's names its models in a note of its own (specs/013-llm-ensemble).
+
+        Args:
+            summary: the summary.
+            note: the closing note, in place of the one naming the model that wrote it.
+            author: a model to name at the end of the file's name too: a panel member's, whose
+                summary would otherwise have the final one's name.
         """
-        if self._models.is_cloud_provider(summary.provider):
-            origin = f"a cloud model from {self._models.label_of(summary.provider)}"
-        else:
-            origin = "a local model"
         blocks = (
             _file_title(summary),
             _type_line(summary),
             summary.text.strip(),
             "---",
-            f"Written by `{summary.model}`, {origin}.",
+            note or f"Written by `{summary.model}`, {self.origin_of(summary.provider)}.",
         )
-        return SummaryFile(_file_name(summary), "\n\n".join(blocks) + "\n")
+        return SummaryFile(_file_name(summary, author), "\n\n".join(blocks) + "\n")
 
-    def _budget(self, run: "_Run", max_tokens: int) -> int:
+    def origin_of(self, provider: str) -> str:
+        """Where a model runs, as a downloaded summary's note says it: a local model, or a cloud
+        model from its provider."""
+        return self._models.origin_of(provider)
+
+    def final_limit(self, summary_type: str) -> int:
+        """The token limit of a summary type's final step."""
+        style = self.style_of(summary_type)
+        return style.max_tokens or self._config.max_tokens or self._llm_defaults.max_tokens
+
+    def final_budget(self, llm: LLMProvider, summary_type: str) -> int:
+        """How many tokens a final prompt may take in a model's window, after reserving the type's
+        final limit and a margin."""
+        return int(llm.context_size() * (1 - self._safety_margin)) - self.final_limit(summary_type)
+
+    def _budget(self, run: "SummaryRun", max_tokens: int) -> int:
         """How many tokens a prompt may take in the run's model, after reserving the reply and a margin."""
         return int(run.llm.context_size() * (1 - self._safety_margin)) - max_tokens
 
-    def _frame_tokens(self, run: "_Run", messages: Sequence[Message]) -> int:
+    def _frame_tokens(self, run: "SummaryRun", messages: Sequence[Message]) -> int:
         return sum(run.llm.count_tokens(message.content) for message in messages)
 
     def _parameters(self, max_tokens: int) -> GenerationParameters:
@@ -415,7 +519,7 @@ class ChapterSummarizer:
             max_tokens=max_tokens,
         )
 
-    def _batches(self, run: "_Run", sources: list[str]) -> list[list[str]]:
+    def _batches(self, run: "SummaryRun", sources: list[str]) -> list[list[str]]:
         """Group consecutive sources into batches that a reply can do justice to.
 
         The context window would hold far more, but the reply is what has to carry it all.
@@ -442,7 +546,7 @@ class ChapterSummarizer:
         limit = int(self._config.map_max_tokens * _WORDS_PER_TOKEN)
         return max(_MIN_PARTIAL_WORDS, min(limit, int(final_budget / parts * _WORDS_PER_TOKEN)))
 
-    def _map(self, run: "_Run", batch: list[str], max_words: int) -> list[str]:
+    def _map(self, run: "SummaryRun", batch: list[str], max_words: int) -> list[str]:
         """Summarize a batch. A reply cut off by its limit lost the end of it, so it is redone in halves."""
         messages = map_messages(run.chapter, _PARTS_SEPARATOR.join(batch), max_words, run.language, run.book_language)
         parameters = self._parameters(self._config.map_max_tokens)
@@ -455,7 +559,7 @@ class ChapterSummarizer:
         middle = len(batch) // 2
         return self._map(run, batch[:middle], max_words) + self._map(run, batch[middle:], max_words)
 
-    def _collapse(self, run: "_Run", partials: list[str], budget: int, report: Callable[[str], None]) -> str:
+    def _collapse(self, run: "SummaryRun", partials: list[str], budget: int, report: Callable[[str], None]) -> str:
         """Merge partial summaries until they fit in the final prompt.
 
         A model can merge three parts into a text as long as all three, so progress is measured in
@@ -479,7 +583,7 @@ class ChapterSummarizer:
                 share /= 2
         return material
 
-    def _groups(self, run: "_Run", partials: list[str]) -> list[list[str]]:
+    def _groups(self, run: "SummaryRun", partials: list[str]) -> list[list[str]]:
         """Consecutive partials, a few at a time, as many as one prompt holds with room for the reply."""
         frame = self._frame_tokens(run, collapse_messages("", "", 0, None, None))
         budget = self._budget(run, self._merge_limit()) - frame
@@ -495,7 +599,7 @@ class ChapterSummarizer:
                 tokens = cost
         return groups
 
-    def _merge(self, run: "_Run", partials: list[str], words: int) -> list[str]:
+    def _merge(self, run: "SummaryRun", partials: list[str], words: int) -> list[str]:
         """Merge a few partials, or condense one. A reply cut off at its limit would lose their end.
 
         A reply no shorter than what it was given gains nothing, and only rewords: the parts stay.
@@ -515,7 +619,7 @@ class ChapterSummarizer:
     def _merge_limit(self) -> int:
         return self._config.map_max_tokens * _MERGE_LIMIT_RATIO
 
-    def _cite(
+    def cite(
         self, summary: str, book_id: str, chapter_number: int, chunks: list[Chunk]
     ) -> tuple[str, list[Citation], int, int]:
         """Look each statement up among the chapter's chunks, and cite the passage it resembles.
@@ -545,7 +649,7 @@ class ChapterSummarizer:
         lines = [_cite_line(line, cite) for line in summary.splitlines()]
         return "\n".join(lines), [cited[number] for number in sorted(cited)], statements, unsourced
 
-    def _verify(self, run: "_Run", summary: str, citations: list[Citation], chunks: list[Chunk]) -> str:
+    def _verify(self, run: "SummaryRun", summary: str, citations: list[Citation], chunks: list[Chunk]) -> str:
         """Check the summary against the passages it cites, as many of them as fit."""
         max_tokens = self._config.map_max_tokens
         budget = self._budget(run, max_tokens) - self._frame_tokens(run, verification_messages(summary, ""))
@@ -556,10 +660,12 @@ class ChapterSummarizer:
             if budget < 0:
                 break
             cited.append(source)
-        return run.step(verification_messages(summary, "\n\n".join(cited)), self._parameters(max_tokens)).text
+        generation = run.step(verification_messages(summary, "\n\n".join(cited)), self._parameters(max_tokens))
+        run.verification_cut_off = generation.stats.finish_reason == FINISHED_BY_LENGTH
+        return generation.text
 
 
-class _Run:
+class SummaryRun:
     """What one model's summary needs at every step, and the counts of how they went.
 
     Attributes:
@@ -576,6 +682,7 @@ class _Run:
         self.chapter = chapter
         self.steps = 0
         self.incomplete_steps = 0
+        self.verification_cut_off = False
         self.lost_sources = 0
         self.prompt_tokens = 0
         self.completion_tokens = 0
@@ -605,6 +712,21 @@ class _Run:
                 "to reasoning: raise the limits in config/generation.yaml."
             )
         return generation
+
+
+# Its name before the ensemble made it public (specs/013-llm-ensemble), which earlier tests use.
+_Run = SummaryRun
+
+
+def chapter_text(chunks: Sequence[Chunk]) -> str:
+    """A chapter's text, its chunks joined as a one-step summary joins them."""
+    return _PARTS_SEPARATOR.join(chunk.text for chunk in chunks)
+
+
+def uncited(text: str) -> str:
+    """A summary as its model wrote it: without the references and the citations that lookup added,
+    which the model was told not to write."""
+    return _LOOKUP_CITATION.sub("", without_references(text)).strip()
 
 
 def _clean_headings(text: str) -> str:
@@ -657,30 +779,13 @@ def _type_line(summary: ChapterSummary) -> str:
     return f"{kind}, in {summary.language}." if summary.language else f"{kind}."
 
 
-def _file_name(summary: ChapterSummary) -> str:
-    """`<book>_chapter_<NN>_<type>[_<language>].md`, a name every system takes.
-
-    Underscores separate the parts and hyphens the words. A name over the limit loses the end of
-    its book part, at a word when it can: the chapter, the type and the language are what tell one
-    book's summaries apart.
-    """
-    parts = [f"chapter_{summary.chapter_number:02d}", _safe_name_part(summary.summary_type)]
+def _file_name(summary: ChapterSummary, author: str | None = None) -> str:
+    """`<book>_chapter_<NN>_<type>[_<language>][_<model>].md`: the chapter, the type, the language
+    and a panel member's model are what tell one book's summaries apart, so a name over the limit
+    loses the end of its book part (file_name())."""
+    parts = [f"chapter_{summary.chapter_number:02d}", name_part(summary.summary_type)]
     if summary.language:
-        parts.append(_safe_name_part(summary.language))
-    rest = "_" + "_".join(parts) + ".md"
-    book = _safe_name_part(summary.book_title) or _safe_name_part(summary.book_id)
-    room = max(_FILE_NAME_LIMIT - len(rest), 1)
-    if len(book) > room:
-        cut = book[:room]
-        if book[room] != "-" and "-" in cut:
-            cut = cut[: cut.rindex("-")]
-        book = cut.rstrip("-")
-    return book + rest
-
-
-def _safe_name_part(text: str) -> str:
-    """Lowercase words of letters and digits in any script, and the marks that combine with them,
-    joined by hyphens. NFC keeps an accented letter one character, however its title was typed."""
-    text = unicodedata.normalize("NFC", text.lower())
-    kept = "".join(c if c.isalnum() or unicodedata.category(c).startswith("M") else " " for c in text)
-    return "-".join(kept.split())
+        parts.append(name_part(summary.language))
+    if author:
+        parts.append(name_part(author))
+    return file_name(name_part(summary.book_title) or name_part(summary.book_id), parts)
