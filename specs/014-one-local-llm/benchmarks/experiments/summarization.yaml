@@ -1,0 +1,15 @@
+name: summarization
+kind: summarization
+description: >-
+  Measures gpt-oss:20b's chapter summaries, against each chapter's key points.
+
+judge:
+  model: gpt-oss:20b
+  embedding_model: qwen3-embedding:0.6b
+  max_tokens: 6000
+  reasoning: medium
+
+variants:
+  - name: gpt_oss_20b
+    overrides:
+      llm: {model: "gpt-oss:20b"}

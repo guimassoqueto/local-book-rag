@@ -1,0 +1,19 @@
+name: performance
+kind: performance
+description: >-
+  Measures gpt-oss:20b's inference speed and memory, at the initial 8K context window and at
+  16K: a cold start, a warm-up, then the median of the runs.
+
+runs: 3
+max_tokens: 256
+
+prompt_book: on_liberty
+
+variants:
+  - name: gpt_oss_20b_8k
+    overrides:
+      llm: {model: "gpt-oss:20b", context_size: 8192}
+
+  - name: gpt_oss_20b_16k
+    overrides:
+      llm: {model: "gpt-oss:20b", context_size: 16384}
