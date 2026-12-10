@@ -226,9 +226,10 @@ def synthesize(
     parameters: GenerationParameters,
     budget: int,
 ) -> tuple[list[Message], Generation, Reply, Generation | None]:
-    """Write a final answer from the members' answers without streaming it, as a benchmark does: its
-    prompt, its generation, its reply, read and checked as any answer's, and the reply check's own
-    generation, None when none was made, whose tokens a benchmark counts too.
+    """Write a final answer from the members' answers without streaming it, as the integration test
+    of the synthesis does (tests/integration/test_ensemble.py): its prompt, its generation, its
+    reply, read and checked as any answer's, and the reply check's own generation, None when none
+    was made.
 
     Raises:
         PromptTooLongError: as synthesis_prompt() does.

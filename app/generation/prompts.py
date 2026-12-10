@@ -43,8 +43,8 @@ _ABSTENTION_CHECK_SYSTEM = "You read replies to questions about books, and say w
 
 # The passages aren't sent: the check reads what the reply gives, not whether the passages support
 # it. Asked to weigh the evidence, gpt-oss abstained on questions its passages answer. Asked to
-# classify replies as answers or abstentions, gemma4 and qwen3.5 took partial answers that say
-# what is missing for abstentions (.specify/bugs/unmarked-abstentions).
+# classify replies as answers or abstentions, local models took partial answers that say what is
+# missing for abstentions (.specify/bugs/unmarked-abstentions).
 _ABSTENTION_CHECK_INSTRUCTIONS = """A reader asked the question below about a book, and got the reply below, written from passages of the book.
 
 Does the reply give the reader any of the information the question asks for?
@@ -150,8 +150,8 @@ def _summary_language_rule(language: str | None, book_language: str | None) -> s
     return "Write in the language of the text."
 
 
-# Shown in the reply's language: asked to translate them, qwen3.5 copied the English headings
-# into Portuguese summaries, even with the language named.
+# Shown in the reply's language: asked to translate them, a local model copied the English
+# headings into Portuguese summaries, even with the language named.
 _SECTIONS = {
     "English": (
         "Chapter overview",

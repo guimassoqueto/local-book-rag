@@ -52,37 +52,6 @@ llm_profiles:
     # models that can switch it off take true or false; null sends nothing.
     reasoning: low
 
-  gemma4:12b:
-    # Gemma's own tokenizer needs a Hugging Face login, so this is an approximation, which
-    # generation.context.safety_margin absorbs.
-    tokenizer:
-      kind: tiktoken
-      name: o200k_base
-
-    # Left to themselves, this model and the two below reason at length, and reasoning counts
-    # against max_tokens: qwen3.5:9b spent 566 tokens on a one-sentence question.
-    reasoning: false
-
-    # This model and the one below sometimes abstain in words, without the no-evidence marker. The
-    # model then reads each such reply again, in one short call, to tell an abstention from an
-    # answer. See check_abstention() and docs/decisions.md.
-    check_abstentions: true
-
-  qwen3.5:9b:
-    tokenizer:
-      kind: huggingface
-      name: Qwen/Qwen3.5-9B
-
-    reasoning: false
-    check_abstentions: true
-
-  qwen3:14b:
-    tokenizer:
-      kind: huggingface
-      name: Qwen/Qwen3-14B
-
-    reasoning: false
-
 
 embedding_profiles:
   qwen3-embedding:0.6b:
@@ -173,8 +142,8 @@ cloud_profiles:
     request_timeout_seconds: 120
 
   gemini:
-    # Gemini's tokenizer, the SentencePiece vocabulary that Gemma's models share, isn't shipped:
-    # Gemma's needs a Hugging Face login, so this is an approximation, and it runs low: on the
+    # Gemini's tokenizer, a SentencePiece vocabulary, isn't shipped, and its open copy needs a
+    # Hugging Face login, so this is an approximation, and it runs low: on the
     # integration tests' prompts, gemini-4-neon counted 1.133 to 1.146 times the app's estimate
     # (2026-11-30), more than generation.context.safety_margin absorbs. So context_size caps about
     # 75K of Google's own tokens, not 64K. Nothing is lost: the API refuses a prompt that doesn't

@@ -213,12 +213,16 @@ def with_llm_model(settings, model):
 def test_the_factory_builds_a_named_model_from_its_own_profile(settings):
     mock_model()
     runtime = OllamaRuntime(BASE_URL, timeout=5)
+    # A model made up for the test, whose profile differs from gpt-oss:20b's in both settings.
+    profile = LLMProfile(tokenizer=TokenizerConfig(kind="tiktoken", name="o200k_base"), reasoning=False)
+    named = with_llm_model(settings, "fake-local:1b")
+    named = named.model_copy(update={"llm_profiles": {**settings.llm_profiles, "fake-local:1b": profile}})
 
-    llm = create_llm_provider(with_llm_model(settings, "gemma4:12b"), runtime)
+    llm = create_llm_provider(named, runtime)
 
-    assert llm.model == "gemma4:12b"
-    assert sent_reasoning(llm) is False  # gemma4's profile, not gpt-oss's "low"
-    assert llm._counter._name == "o200k_base"  # gemma4's tokenizer, not gpt-oss's o200k_harmony
+    assert llm.model == "fake-local:1b"
+    assert sent_reasoning(llm) is False  # the made-up profile's, not gpt-oss's "low"
+    assert llm._counter._name == "o200k_base"  # the made-up profile's tokenizer, not gpt-oss's o200k_harmony
 
 
 def test_a_model_without_a_profile_is_refused(settings):

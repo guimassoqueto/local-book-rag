@@ -544,7 +544,7 @@ def test_the_language_can_be_chosen(settings, catalog, tmp_path):
 
     system, user = llm.calls[-1][0]
     assert "Write in Portuguese" in system.content
-    assert "## Visão geral do capítulo" in user.content  # asked to translate them, qwen3.5 didn't
+    assert "## Visão geral do capítulo" in user.content  # asked to translate them, a local model didn't
     assert "## Chapter overview" not in user.content
 
 
@@ -557,7 +557,7 @@ def test_the_book_language_is_the_default(settings, catalog, tmp_path):
 
 
 def test_a_book_language_without_a_name_falls_back_to_the_text(settings, catalog, tmp_path):
-    # Told "Write in pt", gpt-oss and qwen3.5 summarized Portuguese chapters in English.
+    # Told "Write in pt", gpt-oss and another local model summarized Portuguese chapters in English.
     catalog.update("book_001", language="nl")
     llm = FakeLLM([FINAL])
 

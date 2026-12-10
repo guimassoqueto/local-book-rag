@@ -69,6 +69,14 @@ def test_embedding_model_needs_a_profile(config_dir, edit_config):
         load_settings(config_dir)
 
 
+def test_a_local_llm_without_a_profile_stops_the_app_naming_it(config_dir, edit_config):
+    # As one of the models whose profiles went would (specs/014-one-local-llm, FR-002).
+    edit_config("models.yaml", lambda c: c["llm"].update(model="fake-local:1b"))
+
+    with pytest.raises(ConfigurationError, match="llm_profiles has no entry for llm.model 'fake-local:1b'"):
+        load_settings(config_dir)
+
+
 def test_the_abstention_check_takes_only_a_boolean(config_dir, edit_config):
     edit_config("models.yaml", lambda c: c["llm_profiles"]["gpt-oss:20b"].update(check_abstentions="sometimes"))
 

@@ -205,7 +205,7 @@ def test_a_marker_written_with_another_dash_is_held_back_too(settings):
 
 @pytest.mark.parametrize("marker", ["[NO-EVIDÊNCIA]", "[NO-EVIDENCIA]", "[no-evidence]", "[NO\u2011EVIDÊNCIA]"])
 def test_a_translated_marker_is_recognized(settings, marker):
-    # gemma4 wrote [NO-EVIDÊNCIA] in a Portuguese answer, and the reader saw it as an answer.
+    # A local model wrote [NO-EVIDÊNCIA] in a Portuguese answer, and the reader saw it as an answer.
     answer = ask(settings, FakeLLM([f"{marker} O texto não contém essa informação."]))
 
     assert answer.insufficient_evidence
