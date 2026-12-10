@@ -475,7 +475,7 @@ the results.
 - [X] T036 Final pass: quickstart § 2's searches, § 7's check, and § 9's reading of `README.md`,
   `docs/` and `.specify/memory/constitution.md` once more, then `make lint-check` and
   `make test`.
-- [ ] T037 When the owner asks for the pull request (quickstart § 9, FR-018, research R16):
+- [X] T037 When the owner asks for the pull request (quickstart § 9, FR-018, research R16):
   - T029 has run;
   - no commit of the branch has `!` after its type or a `BREAKING CHANGE` footer;
   - after `git fetch --tags`, `git tag --sort=-v:refname | head -1` prints `v0.13.7`. Otherwise
