@@ -37,11 +37,15 @@ check-updates:
 # (claude's --no-model-invocation). `extension add` and `update` render extension skills
 # for the default integration only, so codex is made the default for a moment to get them.
 # `integration use` rewrites the shared scripts without their executable bit, which the
-# skills need: the chmod puts it back.
+# skills need: the chmod puts it back. `extension update` asks before it updates and has no
+# --yes; without a terminal, as when an agent runs it, the question reads end of input and
+# stops the target. So the target answers yes once, for whoever runs it, and nobody is asked:
+# an unwanted update is undone afterwards, by restoring the files it changed and deleting
+# the ones it added (`git restore`, then `git clean` on the new paths).
 speckit-upgrade:
 	@uv run specify integration upgrade claude
 	@uv run specify integration upgrade codex
-	@uv run specify extension update
+	@printf 'y\n' | uv run specify extension update
 	@uv run specify integration use codex
 	@uv run specify integration use claude
 	@chmod +x .specify/scripts/bash/*.sh
