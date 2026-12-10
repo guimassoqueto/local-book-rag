@@ -1399,7 +1399,13 @@ changed nothing else, every other file byte for byte. `make speckit-upgrade` doe
 each upgrade. The switch has one side effect: `integration use` rewrites the shared scripts in
 `.specify/scripts/bash/` without their executable bit, so they were committed that way, and the
 first `/speckit-specify` failed with "Permission denied". The target puts the bit back, and git
-records it.
+records it. It also answers `specify extension update`'s question itself. The question only comes
+when an extension has an update, and the command has no `--yes`: when `assess` 1.0.3 came out, an
+agent's run, without a terminal, read end of input, aborted, and stopped the target before the
+switch and the chmod. The target answers yes once, for a person in a terminal too, so nobody is
+asked, and a second question would still stop it. An update nobody wants is undone afterwards,
+like anything else the target regenerates: the files it changed are restored, and the ones it
+added, such as a new command's skills, are deleted, since `git restore` leaves them.
 
 **In Claude Code, only the user can start a core skill.** Installed with `--no-model-invocation`,
 Claude doesn't start a specification on its own when asked for a small change, and nine skill
