@@ -383,7 +383,16 @@ def anthropic_model_info(name, window=1_000_000, efforts=EFFORTS, adaptive=True)
 
 
 THINKING_TYPES = ("adaptive", "between_tools", "disabled", "enabled")
-FEATURES = ("batch", "citations", "code_execution", "image_input", "pdf_input", "structured_outputs")
+# The SDK requires every capability its version knows: anthropic 2.19 added `async_tools`.
+FEATURES = (
+    "async_tools",
+    "batch",
+    "citations",
+    "code_execution",
+    "image_input",
+    "pdf_input",
+    "structured_outputs",
+)
 
 
 @dataclass
