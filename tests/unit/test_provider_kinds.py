@@ -247,7 +247,7 @@ def test_the_ensemble_its_tabs_and_its_commands_name_no_provider_and_no_model():
         application / "generation" / name for name in ("ensemble.py", "ensemble_answers.py", "ensemble_summaries.py")
     ]
     files += [*(application / "interface").rglob("*.py"), application / "main.py"]
-    names = ("anthropic", "openai", "gemini", "google", "claude", "gpt-", "gemma", "qwen", "fakecloud")
+    names = ("anthropic", "openai", "gemini", "google", "claude", "gpt-", "qwen", "fakecloud")
 
     named = {str(path): [name for name in names if name in path.read_text(encoding="utf-8").lower()] for path in files}
 

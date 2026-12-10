@@ -68,7 +68,7 @@ def nothing_retrieved(question: str, language: str | None) -> str:
 
 
 # gpt-oss can write the marker's hyphen as a non-breaking one (U+2011), or as another dash, and
-# gemma4 translated the marker itself, as [NO-EVIDÊNCIA]. Both read as the marker.
+# another local model translated the marker itself, as [NO-EVIDÊNCIA]. Both read as the marker.
 _DASHES = str.maketrans(dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u2212", "-"))
 _MARKER_START = NO_EVIDENCE_MARKER[: NO_EVIDENCE_MARKER.index("EVID") + len("EVID")]
 _MARKER = re.compile(re.escape(_MARKER_START) + r"\w{0,12}\]", re.IGNORECASE)
@@ -175,8 +175,8 @@ def read_reply(generation: Generation | None, chunks: Sequence[Chunk]) -> Reply:
 def check_abstention(llm: LLMProvider, question: str, reply: Reply, parameters: GenerationParameters) -> Reply:
     """Read a reply without the marker again for an abstention in words, if the model's profile asks.
 
-    gemma4 and qwen3.5 sometimes abstain without the no-evidence marker: asked who did something,
-    they reply that the passages say only "someone". Rewording the prompt made gpt-oss abstain on
+    Some models sometimes abstain without the no-evidence marker: asked who did something, they
+    reply that the passages say only "someone". Rewording the prompt made gpt-oss abstain on
     questions its passages answer (.specify/bugs/unmarked-abstentions), so the model that wrote the
     reply reads it again instead, without the passages. The application shows an abstention only
     once the reply is finished, so one recognized here is shown as any other.

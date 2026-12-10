@@ -212,6 +212,20 @@ def pull(container, monkeypatch, capsys):
     return out.splitlines(), readied
 
 
+def test_pull_models_all_pulls_one_local_llm_and_the_embedding_models(container, settings, monkeypatch, capsys):
+    """--all pulls every model with a profile, for benchmarks: with the shipped configuration, gpt-oss:20b is
+    the only LLM among them (specs/014-one-local-llm, FR-003)."""
+    pulled = []
+    monkeypatch.setattr(container.runtime, "pull", lambda model: pulled.append(model) or iter(()), raising=False)
+    monkeypatch.setattr(main, "local_snapshot", lambda model: "ready")
+    monkeypatch.setattr(main, "create_token_counter", lambda config: WordCounter())
+
+    out, _ = run(main._pull_models, dataclasses.replace(container, settings=settings), capsys, all=True)
+
+    assert pulled == ["bge-m3", "gpt-oss:20b", "qwen3-embedding:0.6b"]
+    assert f"{settings.reranker.model}:" in out.splitlines()
+
+
 def test_without_cloud_settings_pull_models_readies_no_cloud_tokenizer(container, monkeypatch, capsys):
     lines, readied = pull(container, monkeypatch, capsys)
 

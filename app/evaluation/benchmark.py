@@ -19,7 +19,6 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from importlib import metadata
 from pathlib import Path
-from random import Random
 from time import perf_counter
 from typing import Any
 
@@ -28,7 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
 
 from app.config.settings import EnvironmentSettings, JudgeConfig, Settings
 from app.container import Container, assemble, build_pipeline
-from app.errors import BookRagError, ConfigurationError, GenerationError, PromptTooLongError
+from app.errors import BookRagError, ConfigurationError, GenerationError
 from app.evaluation.dataset import (
     BenchmarkQuestion,
     ChapterKeyPoints,
@@ -53,14 +52,11 @@ from app.evaluation.retrieval_metrics import (
     reciprocal_rank,
 )
 from app.evaluation.summary_metrics import SummaryJudge
-from app.generation.base import FINISHED_BY_LENGTH, Generation, GenerationParameters, LLMProvider
-from app.generation.ensemble import PanelChoices
-from app.generation.ensemble_answers import all_abstained, synthesize
-from app.generation.ensemble_summaries import EnsembleSummarizer
+from app.generation.base import Generation, GenerationParameters, LLMProvider
 from app.generation.factory import create_llm_provider
-from app.generation.prompts import PanelAnswer, answer_letter, question_answering_messages
+from app.generation.prompts import question_answering_messages
 from app.generation.question_answering import Reply, abstention_checked, read_reply
-from app.generation.summarization import ChapterSummary, SummaryRun, uncited
+from app.generation.summarization import ChapterSummary, SummaryRun
 from app.ingestion.chunker import Chunk
 from app.ingestion.validation import validate_upload
 from app.retrieval.base import RetrievalFilters
@@ -126,27 +122,11 @@ _SUMMARY_METRICS = (
 )
 
 
-class EnsembleVariant(BaseModel):
-    """An ensemble of local models, as a variant runs it (specs/013-llm-ensemble, contracts/benchmark.md).
-
-    Attributes:
-        members: the panel, two or more, none twice, each with a profile in llm_profiles.
-        synthesizer: the model that writes the final answer or summary, outside the panel.
-    """
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    members: tuple[str, ...]
-    synthesizer: str
-
-
 class VariantConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     name: str
     overrides: dict[str, Any] = Field(default_factory=dict)
-    # The variant's overrides apply to every model of the ensemble.
-    ensemble: EnsembleVariant | None = None
 
 
 class Experiment(BaseModel):
@@ -264,7 +244,6 @@ class BenchmarkRunner:
             ConfigurationError: a book's file is missing or isn't the expected one.
         """
         self._check_books()
-        self._check_variants(experiment)
         environment = self._describe_environment(experiment, commit)  # first: a run can take hours
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
         directory = self._root / "results" / f"{experiment.name}_{stamp}"
@@ -287,56 +266,6 @@ class BenchmarkRunner:
                 metrics = _PERFORMANCE_METRICS
         self._write(directory, experiment, environment, rows.all, metrics, limit)
         return directory
-
-    def _check_variants(self, experiment: Experiment) -> None:
-        """Refuse an ensemble variant that breaks a rule, before any model is asked (contracts/benchmark.md).
-
-        A cloud model has no profile in llm_profiles, so the first rule refuses it, with no request
-        to any provider: benchmarks run local models only (Principle I).
-        """
-        for variant in experiment.variants:
-            ensemble = variant.ensemble
-            if ensemble is None:
-                continue
-            prefix = f"Variant {variant.name}:"
-            if experiment.kind not in ("generation", "summarization"):
-                raise ConfigurationError(
-                    f"{prefix} an ensemble answers or summarizes, so a {experiment.kind} experiment can't hold one."
-                )
-            profiles = apply_overrides(self._settings, variant.overrides).llm_profiles
-            unknown = next((name for name in (*ensemble.members, ensemble.synthesizer) if name not in profiles), None)
-            if unknown is not None:
-                raise ConfigurationError(
-                    f"{prefix} {unknown} has no profile in llm_profiles. Benchmarks run local models only."
-                )
-            if len(ensemble.members) < 2:
-                raise ConfigurationError(f"{prefix} a panel needs two or more models.")
-            repeated = next((name for name in ensemble.members if ensemble.members.count(name) > 1), None)
-            if repeated is not None:
-                raise ConfigurationError(f"{prefix} {repeated} is in the panel twice.")
-            if ensemble.synthesizer in ensemble.members:
-                raise ConfigurationError(
-                    f"{prefix} {ensemble.synthesizer} is in the panel, so it can't write the final answer."
-                )
-
-    def _model_settings(self, variant: VariantConfig, model: str) -> Settings:
-        """An ensemble model's configuration: the variant's overrides, with its model."""
-        return apply_overrides(self._settings, _merged(variant.overrides, {"llm": {"model": model}}))
-
-    def _shared(self, experiment: Experiment) -> dict[str, dict[str, str]]:
-        """For each ensemble variant, its members that run as a single variant of the experiment runs
-        its model, with the same configuration, and that variant's name. Their replies and summaries
-        are computed once, whichever comes first (FR-031)."""
-        singles: dict[str, str] = {}
-        for variant in experiment.variants:
-            if variant.ensemble is None:
-                singles.setdefault(_settings_key(apply_overrides(self._settings, variant.overrides)), variant.name)
-        shared: dict[str, dict[str, str]] = {}
-        for variant in experiment.variants:
-            for model in variant.ensemble.members if variant.ensemble else ():
-                if (single := singles.get(_settings_key(self._model_settings(variant, model)))) is not None:
-                    shared.setdefault(variant.name, {})[model] = single
-        return shared
 
     def _check_books(self) -> None:
         """Stop before any work when a book isn't the file the dataset names.
@@ -453,8 +382,8 @@ class BenchmarkRunner:
     def _run_generation(self, experiment: Experiment, limit: int | None, rows: "_Rows") -> None:
         """Compare LLMs on identical contexts: retrieval runs once, before any of them answers.
 
-        A model's reply to a question is computed once in a run, by the first variant that needs it:
-        its own, or an ensemble it is a member of (contracts/benchmark.md).
+        A model's reply to a question is computed once in a run, by the first variant that needs it
+        (contracts/benchmark.md).
         """
         judge_config = _require_judge(experiment)
         workspace = self._open(self._settings)
@@ -480,13 +409,7 @@ class BenchmarkRunner:
                 for question in questions
             }
             computed: dict[str, dict[str, _Answered | _Failed]] = {}
-            shared = self._shared(experiment)
             for variant in experiment.variants:
-                if variant.ensemble is not None:
-                    self._run_ensemble_generation(
-                        variant, questions, contexts, workspace, judge, computed, shared, rows
-                    )
-                    continue
                 settings = apply_overrides(self._settings, variant.overrides)
                 answers = self._replies(
                     variant.name, settings, questions, contexts, workspace.container.runtime, computed
@@ -502,9 +425,9 @@ class BenchmarkRunner:
                         "category": question.category,
                         "model": settings.llm.model,
                         "failed": isinstance(answered, _Failed),
-                        # Every row has its tokens: an answer's with its reply check's, which its provider
-                        # bills, and a failed reply's, those it spent before it failed, null when it gave
-                        # none, as an ensemble's member counts them (FR-031, contracts/benchmark.md).
+                        # Every row has its tokens: an answer's with its reply check's, and a failed reply's,
+                        # those it spent before it failed, which its provider billed all the same; null when
+                        # it gave none (specs/013-llm-ensemble, FR-031, contracts/benchmark.md).
                         "prompt_tokens": answered.prompt_tokens,
                         "completion_tokens": answered.completion_tokens,
                     }
@@ -550,119 +473,6 @@ class BenchmarkRunner:
         computed[key] = answers
         return answers
 
-    def _run_ensemble_generation(
-        self,
-        variant: VariantConfig,
-        questions: Sequence[BenchmarkQuestion],
-        contexts: Mapping[str, Sequence[Chunk]],
-        workspace: Workspace,
-        judge: RagasJudge,
-        computed: dict[str, dict[str, "_Answered | _Failed"]],
-        shared: Mapping[str, Mapping[str, str]],
-        rows: "_Rows",
-    ) -> None:
-        """An ensemble variant, phase by phase: each member answers every question, then the
-        synthesizer writes every final answer, then the judge scores them (contracts/benchmark.md).
-        A question that no member answered, or whose synthesizer failed, is a failed row: no local
-        model answers alone in a benchmark."""
-        assert variant.ensemble is not None
-        ensemble = variant.ensemble
-        runtime = workspace.container.runtime
-        members = [
-            self._replies(
-                f"{variant.name}: {model}", self._model_settings(variant, model), questions, contexts, runtime, computed
-            )
-            for model in ensemble.members
-        ]
-        settings = self._model_settings(variant, ensemble.synthesizer)
-        synthesizer: LLMProvider | None = None
-        finals: dict[str, _Final] = {}
-        for position, question in enumerate(questions, start=1):
-            replies = [answers[question.id] for answers in members]
-            answering = [index for index, answered in enumerate(replies) if isinstance(answered, _Answered)]
-            if not answering:
-                finals[question.id] = _Final("every member failed")
-            elif all(answered.reply.insufficient_evidence for answered in replies if isinstance(answered, _Answered)):
-                text = all_abstained(question.question, None)
-                finals[question.id] = _Final("all abstained", reply=Reply(text, (), (), True))
-            else:
-                self._say(f"{variant.name}: synthesizing {position} of {len(questions)}")
-                synthesizer = synthesizer or create_llm_provider(settings, runtime)
-                order = list(answering)
-                Random(f"{_SEED}:{question.id}").shuffle(order)
-                finals[question.id] = self._synthesis(
-                    synthesizer, settings, question, contexts[question.id], replies, order
-                )
-
-        for position, question in enumerate(questions, start=1):
-            self._say(f"{variant.name}: judging {position} of {len(questions)}")
-            final = finals[question.id]
-            row: dict[str, Any] = {
-                "variant": variant.name,
-                "question": question.id,
-                "book": question.book,
-                "category": question.category,
-                "model": ensemble.synthesizer,
-                "failed": final.reply is None,
-            }
-            if final.reply is not None:
-                row |= self._judge_answer(question, final.reply, contexts[question.id], judge, workspace)
-                row["answer"] = final.reply.text
-            synthesis = final.generation.stats if final.generation is not None else None
-            if synthesis is not None:
-                row["tokens_per_second"] = synthesis.tokens_per_second
-                row["total_seconds"] = synthesis.total_seconds
-            # The synthesis's tokens: a reply's with its check's, or those a failed one spent (FR-031).
-            seconds: float | None = None
-            spent = final.spent
-            if final.generation is not None:
-                read, generated, seconds = _spent(final.generation, final.check)
-                spent = (read, generated)
-            letters = {index: answer_letter(position) for position, index in enumerate(final.order)}
-            ran = shared.get(variant.name, {})
-            panel = [
-                _member_reply_row(model, members[index][question.id], letters.get(index), ran.get(model))
-                for index, model in enumerate(ensemble.members)
-            ]
-            row |= {
-                "outcome": final.outcome,
-                "order": [ensemble.members[index] for index in final.order],
-                "members": panel,
-                "synthesis_prompt_tokens": spent[0] if spent else None,
-                "synthesis_completion_tokens": spent[1] if spent else None,
-                "synthesis_seconds": seconds,
-                "prompt_tokens": _total(panel, "prompt_tokens") + (spent[0] if spent else 0),
-                "completion_tokens": _total(panel, "completion_tokens") + (spent[1] if spent else 0),
-            }
-            rows.append(row)
-
-    def _synthesis(
-        self,
-        synthesizer: LLMProvider,
-        settings: Settings,
-        question: BenchmarkQuestion,
-        chunks: Sequence[Chunk],
-        replies: Sequence["_Answered | _Failed"],
-        order: Sequence[int],
-    ) -> "_Final":
-        """A final answer, from the members' replies in the drawn order, as the application writes
-        one, through generate rather than a stream."""
-        parameters = _answer_parameters(settings)
-        budget = int(synthesizer.context_size() * (1 - settings.generation.context.safety_margin))
-        answers = [_panel_answer(replies[index]) for index in order]
-        try:
-            _, generation, reply, check = synthesize(
-                synthesizer, question.question, chunks, answers, None, parameters, budget - parameters.max_tokens
-            )
-        except BookRagError as exc:
-            self._say(f"  {question.id}: {exc}")
-            # A prompt that didn't fit was never sent, so no member stands for a letter, as in the app.
-            if isinstance(exc, PromptTooLongError):
-                return _Final("synthesizer failed")
-            # One that was keeps the tokens its reply spent when it came back without text (FR-031).
-            return _Final("synthesizer failed", tuple(order), spent=_Failed.of(exc).spent)
-        return _Final("synthesized", tuple(order), reply, generation, check)
-
     def _judge_llm(self, judge: JudgeConfig, runtime: OllamaRuntime) -> LLMProvider:
         """The judge at the widest window: it has to read an answer and its sources, and still reply."""
         window = self._settings.generation.context.max_size
@@ -705,21 +515,18 @@ class BenchmarkRunner:
 
     def _run_summarization(self, experiment: Experiment, limit: int | None, rows: "_Rows") -> None:
         """Compare LLMs on whole chapters. A model's summary of a chapter is computed once in a run, by
-        the first variant that needs it: its own, or an ensemble it is a member of."""
+        the first variant that needs it."""
         judge_config = _require_judge(experiment)
         computed: dict[str, dict[tuple[str, str], ChapterSummary | _Failed]] = {}
-        shared = self._shared(experiment)
         for variant in experiment.variants:
             settings = apply_overrides(self._settings, variant.overrides)
             workspace = self._open(settings)
             judge = SummaryJudge(
                 self._judge_llm(judge_config, workspace.container.runtime), _judge_parameters(judge_config)
             )
-            if variant.ensemble is not None:
-                self._run_ensemble_summarization(variant, limit, workspace, judge, computed, shared, rows)
-                continue
             chapters = self._chapters(limit, workspace)
-            # Written as an ensemble's member writes its own, so that a failed one counts alike (FR-031).
+            # Each written with a run of its own, so that a failed one keeps the tokens its finished
+            # steps spent, which its provider billed (specs/013-llm-ensemble, FR-031).
             summaries = self._summaries(variant.name, settings, chapters, workspace, computed)
             for points, number in chapters:
                 summary = summaries[(points.book, points.chapter)]
@@ -768,8 +575,8 @@ class BenchmarkRunner:
         computed: dict[str, dict[tuple[str, str], "ChapterSummary | _Failed"]],
     ) -> dict[tuple[str, str], "ChapterSummary | _Failed"]:
         """A model's summary of every chapter, each written as one model's whole summary, computed
-        once in a run for every variant that runs the model with this configuration: its own, or an
-        ensemble it is a member of. A failed one keeps the tokens its finished steps spent."""
+        once in a run for every variant that runs the model with this configuration. A failed one
+        keeps the tokens its finished steps spent."""
         summaries = computed.setdefault(_settings_key(settings), {})
         summarizer = workspace.container.summaries
         llm: LLMProvider | None = None
@@ -789,130 +596,6 @@ class BenchmarkRunner:
                 continue
             summaries[(points.book, points.chapter)] = replace(written, total_seconds=perf_counter() - started)
         return summaries
-
-    def _run_ensemble_summarization(
-        self,
-        variant: VariantConfig,
-        limit: int | None,
-        workspace: Workspace,
-        judge: SummaryJudge,
-        computed: dict[str, dict[tuple[str, str], "ChapterSummary | _Failed"]],
-        shared: Mapping[str, Mapping[str, str]],
-        rows: "_Rows",
-    ) -> None:
-        """An ensemble variant, phase by phase: each member summarizes every chapter, then the
-        synthesizer writes every final summary, then the judge scores them (contracts/benchmark.md)."""
-        assert variant.ensemble is not None
-        ensemble = variant.ensemble
-        chapters = self._chapters(limit, workspace)
-        members = [
-            self._summaries(
-                f"{variant.name}: {model}", self._model_settings(variant, model), chapters, workspace, computed
-            )
-            for model in ensemble.members
-        ]
-        settings = self._model_settings(variant, ensemble.synthesizer)
-        ensembles = EnsembleSummarizer(settings, workspace.container.summaries, PanelChoices.off())
-        synthesizer: LLMProvider | None = None
-        finals: dict[tuple[str, str], _FinalSummary] = {}
-        for points, number in chapters:
-            key = (points.book, points.chapter)
-            written = [summaries[key] for summaries in members]
-            answering = [index for index, summary in enumerate(written) if isinstance(summary, ChapterSummary)]
-            if not answering:
-                finals[key] = _FinalSummary("every member failed")
-                continue
-            self._say(f"{variant.name}: synthesizing {points.chapter[:50]}")
-            synthesizer = synthesizer or create_llm_provider(settings, workspace.container.runtime)
-            order = list(answering)
-            Random(f"{_SEED}:{points.book}:{points.chapter}").shuffle(order)
-            book, chunks = workspace.container.summaries.chapter(workspace.books[points.book].book_id, number)
-            drafts = [summary for index in order if isinstance(summary := written[index], ChapterSummary)]
-            started = perf_counter()
-            run: SummaryRun | None = None
-            read_chapter = False
-            try:
-                messages, read_chapter = ensembles.synthesis_prompt(synthesizer, book, chunks, "standard", None, drafts)
-                run = SummaryRun(synthesizer, book.language, None, chunks[0].chapter_title)
-                final = ensembles.write_synthesis(
-                    run, book, chunks, "standard", messages, read_chapter, drafts, lambda message: None
-                )
-            except BookRagError as exc:
-                self._say(f"  {exc}")
-                # A prompt that didn't fit was never sent: no letters, no tokens, as in the app. One that
-                # was keeps the tokens its finished steps spent (FR-031).
-                if run is None:
-                    finals[key] = _FinalSummary("synthesizer failed")
-                else:
-                    spent = (run.prompt_tokens, run.completion_tokens)
-                    finals[key] = _FinalSummary(
-                        "synthesizer failed", tuple(order), read_chapter=read_chapter, spent=spent
-                    )
-                continue
-            final = replace(final, total_seconds=perf_counter() - started)
-            finals[key] = _FinalSummary("synthesized", tuple(order), final, read_chapter)
-
-        for points, number in chapters:
-            key = (points.book, points.chapter)
-            final = finals[key]
-            letters = {index: answer_letter(position) for position, index in enumerate(final.order)}
-            ran = shared.get(variant.name, {})
-            panel = [
-                _member_summary_row(model, members[index][key], letters.get(index), ran.get(model))
-                for index, model in enumerate(ensemble.members)
-            ]
-            ensemble_fields = {
-                "outcome": final.outcome,
-                "order": [ensemble.members[index] for index in final.order],
-                "read_chapter": final.read_chapter,
-                "members": panel,
-            }
-            summary = final.summary
-            if summary is None:
-                spent = final.spent
-                rows.append(
-                    {
-                        "variant": variant.name,
-                        "book": points.book,
-                        "chapter": points.chapter,
-                        "failed": True,
-                        "model": ensemble.synthesizer,
-                        **ensemble_fields,
-                        # What the members and a failed synthesis spent, as a failed generation row keeps it.
-                        "synthesis_prompt_tokens": spent[0] if spent else None,
-                        "synthesis_completion_tokens": spent[1] if spent else None,
-                        "synthesis_seconds": None,
-                        "prompt_tokens": _total(panel, "prompt_tokens") + (spent[0] if spent else 0),
-                        "completion_tokens": _total(panel, "completion_tokens") + (spent[1] if spent else 0),
-                    }
-                )
-                continue
-            self._say(f"{variant.name}: judging {points.chapter[:50]}")
-            sources = [chunk.text for chunk in workspace.chunks[points.book] if chunk.chapter_number == number]
-            scores = judge.score(summary, points.key_points, sources)
-            rows.append(
-                {
-                    "variant": variant.name,
-                    "book": points.book,
-                    "chapter": points.chapter,
-                    "failed": False,
-                    "model": ensemble.synthesizer,
-                    "strategy": summary.strategy,
-                    "steps": summary.steps,
-                    "incomplete_steps": summary.incomplete_steps,
-                    "chunks_covered_share": summary.chunks_covered / summary.chunks_total,
-                    "total_seconds": summary.total_seconds,
-                    **asdict(scores),
-                    "summary": summary.text,
-                    **ensemble_fields,
-                    # The synthesizer's own, apart from the members', as a generation row has them (FR-031).
-                    "synthesis_prompt_tokens": summary.prompt_tokens,
-                    "synthesis_completion_tokens": summary.completion_tokens,
-                    "synthesis_seconds": summary.total_seconds,
-                    "prompt_tokens": _total(panel, "prompt_tokens") + summary.prompt_tokens,
-                    "completion_tokens": _total(panel, "completion_tokens") + summary.completion_tokens,
-                }
-            )
 
     def _run_performance(self, experiment: Experiment, rows: "_Rows") -> None:
         workspace = self._open(self._settings)
@@ -958,9 +641,6 @@ class BenchmarkRunner:
             "by_book": summarize(rows, metrics, "book") if rows and "book" in rows[0] else [],
             "rows": rows,
         }
-        if any(variant.ensemble is not None for variant in experiment.variants):
-            # Each ensemble's members that shared their replies or summaries with their own variant (FR-031).
-            report["shared"] = self._shared(experiment)
         (directory / "results.json").write_text(json.dumps(report, ensure_ascii=False, indent=1, default=str))
         _write_csv(directory / "summary.csv", summary or rows)
         _write_csv(directory / "rows.csv", rows)
@@ -973,8 +653,6 @@ class BenchmarkRunner:
         for variant in experiment.variants:
             settings = apply_overrides(self._settings, variant.overrides)
             models |= {settings.llm.model, settings.embedding.model}
-            if variant.ensemble is not None:
-                models |= {*variant.ensemble.members, variant.ensemble.synthesizer}
         if experiment.judge is not None:
             models |= {experiment.judge.model, experiment.judge.embedding_model}
         gpu = query_gpu()
@@ -1000,13 +678,6 @@ class BenchmarkRunner:
                 for entry in self._dataset.books
             },
         }
-        if any(variant.ensemble is not None for variant in experiment.variants):
-            # How each answer's and summary's letters were drawn, so that the run can be repeated.
-            environment["ensemble_order"] = {
-                "seed": _SEED,
-                "answers": "Random(f'{seed}:{question.id}')",
-                "summaries": "Random(f'{seed}:{book}:{chapter}')",
-            }
         return environment
 
 
@@ -1050,24 +721,6 @@ class _Answered:
     def completion_tokens(self) -> int:
         return _spent(self.generation, self.check)[1]
 
-    @property
-    def seconds(self) -> float:
-        return _spent(self.generation, self.check)[2]
-
-
-@dataclass(frozen=True)
-class _Final:
-    """An ensemble's final answer to a question: its outcome, the members' order in the synthesis,
-    and the reply, None for a failed row."""
-
-    outcome: str
-    order: tuple[int, ...] = ()
-    reply: Reply | None = None
-    generation: Generation | None = None
-    check: Generation | None = None
-    # A failed synthesis's tokens, those its reply spent when it came back without text; None otherwise.
-    spent: tuple[int, int] | None = None
-
 
 @dataclass(frozen=True)
 class _Failed:
@@ -1091,18 +744,6 @@ class _Failed:
         return self.prompt_tokens, self.completion_tokens or 0
 
 
-@dataclass(frozen=True)
-class _FinalSummary:
-    """An ensemble's final summary of a chapter, None for a failed row."""
-
-    outcome: str
-    order: tuple[int, ...] = ()
-    summary: ChapterSummary | None = None
-    read_chapter: bool = False
-    # A failed synthesis's tokens, those its finished steps spent; None when it wasn't sent.
-    spent: tuple[int, int] | None = None
-
-
 def _settings_key(settings: Settings) -> str:
     """Identify a model's configuration: the same key, the same replies and summaries."""
     return hashlib.sha256(settings.model_dump_json().encode()).hexdigest()
@@ -1118,76 +759,6 @@ def _answer_parameters(settings: Settings) -> GenerationParameters:
     )
 
 
-def _panel_answer(answered: _Answered | _Failed) -> PanelAnswer:
-    """A member's reply as a synthesis gets it."""
-    assert isinstance(answered, _Answered)
-    cut_off = answered.generation.stats.finish_reason == FINISHED_BY_LENGTH
-    return PanelAnswer(answered.reply.text, answered.reply.insufficient_evidence, cut_off)
-
-
-def _member_reply_row(
-    model: str, answered: _Answered | _Failed, letter: str | None, shared: str | None
-) -> dict[str, Any]:
-    """A member's part in an ensemble's generation row. A failed member's has the tokens its reply
-    spent, when it came back without text (FR-031)."""
-    if isinstance(answered, _Failed):
-        tokens = {"prompt_tokens": answered.prompt_tokens, "completion_tokens": answered.completion_tokens}
-        empty = dict.fromkeys(("answer", "abstained", "invented_citations"))
-        return {
-            "letter": None,
-            "model": model,
-            "outcome": "failed",
-            **empty,
-            **tokens,
-            "seconds": None,
-            "shared": shared,
-        }
-    reply = answered.reply
-    return {
-        "letter": letter,
-        "model": model,
-        "outcome": "abstained" if reply.insufficient_evidence else "answered",
-        "answer": reply.text,
-        "abstained": reply.insufficient_evidence,
-        "invented_citations": len(reply.invented_citations),
-        "prompt_tokens": answered.prompt_tokens,
-        "completion_tokens": answered.completion_tokens,
-        "seconds": answered.seconds,
-        "shared": shared,
-    }
-
-
-def _member_summary_row(
-    model: str, summary: ChapterSummary | _Failed, letter: str | None, shared: str | None
-) -> dict[str, Any]:
-    """A member's part in an ensemble's summarization row: its summary as its model wrote it, or,
-    for a failed one, the tokens its finished steps spent (FR-031)."""
-    if isinstance(summary, _Failed):
-        tokens = {"prompt_tokens": summary.prompt_tokens, "completion_tokens": summary.completion_tokens}
-        empty = dict.fromkeys(("summary", "steps", "statements_without_source"))
-        return {
-            "letter": None,
-            "model": model,
-            "outcome": "failed",
-            **empty,
-            **tokens,
-            "seconds": None,
-            "shared": shared,
-        }
-    return {
-        "letter": letter,
-        "model": model,
-        "outcome": "answered",
-        "summary": uncited(summary.text),
-        "steps": summary.steps,
-        "statements_without_source": summary.statements_without_source,
-        "prompt_tokens": summary.prompt_tokens,
-        "completion_tokens": summary.completion_tokens,
-        "seconds": summary.total_seconds,
-        "shared": shared,
-    }
-
-
 def _spent(generation: Generation, check: Generation | None) -> tuple[int, int, float]:
     """The tokens read and generated, and the seconds, of a reply and its reply check together."""
     stats = generation.stats
@@ -1199,11 +770,6 @@ def _spent(generation: Generation, check: Generation | None) -> tuple[int, int, 
         stats.completion_tokens + extra.completion_tokens,
         stats.total_seconds + extra.total_seconds,
     )
-
-
-def _total(panel: Sequence[Mapping[str, Any]], field: str) -> int:
-    """A field added up over an ensemble's members, a failed member's counting nothing."""
-    return sum(member[field] or 0 for member in panel)
 
 
 def _judge_parameters(judge: JudgeConfig) -> GenerationParameters:
@@ -1260,10 +826,7 @@ def _write_csv(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
 
 
 def _cell(value: Any) -> Any:
-    """A list in one cell, its items joined as relevant_chunks is: a retrieval row's ranking and context.
-    A list of mappings, an ensemble's members, is written as JSON."""
-    if isinstance(value, list) and any(isinstance(item, Mapping) for item in value):
-        return json.dumps(value, ensure_ascii=False, default=str)
+    """A list in one cell, its items joined as relevant_chunks is: a retrieval row's ranking and context."""
     return "; ".join(map(str, value)) if isinstance(value, list) else value
 
 

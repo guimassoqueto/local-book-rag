@@ -321,8 +321,7 @@ class EnsembleSummarizer:
         summaries: Sequence[ChapterSummary],
     ) -> tuple[list[Message], bool]:
         """The synthesis prompt from the members' whole summaries, in the drawn order, and whether it
-        holds the chapter's text, which goes in when it fits beside them (research.md R8). A benchmark
-        builds its syntheses here too.
+        holds the chapter's text, which goes in when it fits beside them (research.md R8).
 
         Raises:
             PromptTooLongError: the summaries don't fit without the chapter either. They are never cut.

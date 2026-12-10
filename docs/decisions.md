@@ -254,10 +254,11 @@ ambiguous to identify ("Explain recursion." reads as French), so below a confide
 general rule stays.
 
 **Summaries name their language, and show their headings in it.** A book stores its language as a
-code, and the summary prompts passed it on as one: told "Write in pt", `gpt-oss` and `qwen3.5`
-summarized both Portuguese chapters of the benchmark in English. Named, the language came out right.
-`qwen3.5` still copied the English headings it was asked to translate, even with the language
-named, so the headings are listed already translated, for the six languages the interface offers.
+code, and the summary prompts passed it on as one: told "Write in pt", `gpt-oss` and another local
+model summarized both Portuguese chapters of the benchmark in English. Named, the language came out
+right. The other model still copied the English headings it was asked to translate, even with the
+language named, so the headings are listed already translated, for the six languages the interface
+offers.
 
 **What the application writes in a reply is in the reply's language too**
 (`.specify/bugs/english-only-strings`). Two texts stood in for the model in English whatever the
@@ -295,14 +296,14 @@ in the text.
 
 **The no-evidence marker is matched with any dash.** `gpt-oss` writes some hyphens as the
 non-breaking hyphen, U+2011, and did so in the marker in 2 of 360 answers. Unrecognized, the
-abstention was shown as an answer, with the marker in its first line. `gemma4` translated the
-marker instead, as `[NO-EVIDÊNCIA]`, on the same question in both of its runs, with the same
-result. A bracket that opens with `[NO-EVID` and closes within a word counts as the marker now.
-The prompt still asks for it in English: changing the prompt would have changed what the
-generation benchmark measured.
+abstention was shown as an answer, with the marker in its first line. Another local model
+translated the marker instead, as `[NO-EVIDÊNCIA]`, on the same question in both of its runs, with
+the same result. A bracket that opens with `[NO-EVID` and closes within a word counts as the
+marker now. The prompt still asks for it in English: changing the prompt would have changed what
+the generation benchmark measured.
 
-**The marker rule keeps its wording.** gemma4 and qwen3.5 sometimes abstain without the
-marker. This happens when the passages mention what was asked about, but not what was asked: asked
+**The marker rule keeps its wording.** Some models sometimes abstain without the marker. This
+happens when the passages mention what was asked about, but not what was asked: asked
 who denounced the will, they reply that the text says only "someone", as if that were part of an
 answer. Two rewordings were measured, and both made gpt-oss, the default, abstain on questions its
 passages answer (`.specify/bugs/unmarked-abstentions/`):
@@ -311,10 +312,11 @@ passages answer (`.specify/bugs/unmarked-abstentions/`):
   it asks about". It also allowed adding what the passages do say after the marker. gpt-oss's
   wrong abstentions rose from 1 to 22 of 75, and its abstention quality fell by 0.233 (−0.322 to
   −0.144). About half said "the source doesn't contain the answer; however…", then gave it. Most
-  of the rest denied an answer the passages hold. gemma4's unmarked abstentions in the probe fell
-  from 8 of 60 to 3.
+  of the rest denied an answer the passages hold. Another local model's unmarked abstentions, in
+  60 questions asked in Spanish, French and German, fell from 8 to 3.
 - **The second** kept only the narrower partial-answer rule. On the same contexts and seed,
-  gpt-oss made 9 wrong abstentions, and gemma4 left 3 unanswerable questions unmarked instead of 1.
+  gpt-oss made 9 wrong abstentions, and the other model left 3 unanswerable questions unmarked
+  instead of 1.
 
 Tests on a single passage in six languages had favored the first wording, and predicted neither
 result. A wording is better measured on the generation benchmark's own contexts, without the
@@ -323,7 +325,8 @@ judge, which takes minutes: whether a reply abstains needs no judging.
 **Some models read their replies again for an abstention.** With `check_abstentions` in its
 profile, a model that leaves out the marker is asked one more question, about its finished reply:
 does it give the reader any of the information the question asks for? A NO makes the reply an
-abstention. It is on for gemma4:12b and qwen3.5:9b.
+abstention. It is on for the Claude models (Cloud models). It was first proved on two local
+models, removed since (the removal of v0.14.0, below).
 - **After the reply, which displays the same way.** The application shows an abstention only once
   the reply is finished, under it. During streaming the marker is only removed.
 - **The model that wrote the reply reads it.** Another model would often have to be loaded in its
@@ -340,79 +343,37 @@ abstention. It is on for gemma4:12b and qwen3.5:9b.
   member and synthesizer events) logged the reply's tokens alone, while the benchmark's rows
   counted both, until `.specify/bugs/reply-check-tokens`. The Chat tab's details still describe
   the reply's own inference, whose speed the check's tokens would distort.
-- **The first wording asked for ANSWER or ABSTENTION**, and both models took partial answers that
-  say what is missing for abstentions: qwen3.5 10 of 25 known answers, gemma4 2. Asking whether
+- **The first wording asked for ANSWER or ABSTENTION**, and both local models took partial answers
+  that say what is missing for abstentions, one 10 of 25 known answers, the other 2. Asking whether
   the reply gives any of what was asked, with "someone" for who counting as nothing, fixed that.
 - **A phrase parser was ruled out.** Some answers are negations ("Mill does not state that he
   accepts…"), and some partial answers open by saying something is missing.
 
-The proof (`tests/integration/test_generation.py`) has each model read its own known
-replies, as in use: 23 for gemma4 and 20 for qwen3.5, asked in six languages, all read as
-labeled but one. It also ran over the benchmark's replies:
+Its proof had each of the two local models read its own known replies, as in use: 23 and 20,
+asked in six languages, all read as labeled but one. It also ran over the benchmark's replies:
 - **Every unanswerable question left unmarked** was recognized.
-- **Answers taken for abstentions**, in gemma4's 150 and qwen3.5's 75:
+- **Answers taken for abstentions**, in the two models' 150 and 75:
   - replies whose evidence retrieval had missed;
-  - one of qwen3.5's, which gives the amount asked, then concludes that the passages don't
-    contain it;
-  - gemma4's partial answer to `think_python_multi_section_05`, in both runs, depending on how
-    the model was loaded.
+  - one that gives the amount asked, then concludes that the passages don't contain it;
+  - a partial answer to `think_python_multi_section_05`, in both of one model's runs, depending
+    on how the model was loaded.
 
-Its limits:
-- **gemma4's verdict on one of its partial answers depends on the load.** "The book states… While
+Its limits, on the two local models it was first proved on:
+- **A verdict on a partial answer depended on how the model was loaded.** "The book states… While
   the text does not provide a direct step-by-step parallel, it describes…" came out an answer
   under one load of the model and an abstention under another, every time within each, at
   temperature 0. The reader then sees the whole answer, under the note that the model found
-  none. The owner kept the check on for gemma4: it ended gemma4's unmarked abstentions in the
-  probe, 8 of 60, and the proof marks this case as a known misread.
-- **Read by the other model, a few known replies came out otherwise.** gemma4 took 4 of qwen3.5's
-  terse partial answers for abstentions, and qwen3.5 missed gpt-oss's "por alguém (o nome não é
-  especificado)".
-- **The benchmark's abstention quality didn't move**, 0.989 for gemma4 and 0.978 for qwen3.5. The
-  unanswerable questions it now recognizes are offset by abstentions on answerable questions
-  whose evidence retrieval missed, which the metric counts as wrong. `evidence_in_context` tells
-  the two apart.
+  none. The owner kept the check on for that model: it ended its unmarked abstentions in Spanish,
+  French and German, 8 of 60, and the proof marked this case as a known misread.
+- **A model reads its own replies best.** Read by the other model, a few known replies came out
+  otherwise: one took 4 of the other's terse partial answers for abstentions, and the other missed
+  gpt-oss's "por alguém (o nome não é especificado)".
+- **The benchmark's abstention quality didn't move**, 0.989 and 0.978. The unanswerable questions
+  it now recognizes are offset by abstentions on answerable questions whose evidence retrieval
+  missed, which the metric counts as wrong. `evidence_in_context` tells the two apart.
 
-**The default LLM is chosen by a rule fixed before its runs.** gpt-oss:20b stays the default.
-
-Why gpt-oss was the first default:
-- The first version's spec (`.TASK/task.md` § 3.1) recommended it for "Reasoning and
-  summarization", with gemma4:12b as the alternative.
-- That was before the comparison its § 15.3 asked for. When that comparison ran, it leaned toward
-  gemma4 (see `docs/benchmark-results.md`).
-
-So `specs/002-gemma4-default-llm` wrote down, before any confirmation run, what gemma4 would have to
-show. The confirmation:
-- **Generation**: `default_llm_generation_20261109T041359173775Z`.
-- **Summarization**: `default_llm_summarization_20261109T060210125028Z`.
-- **The probe**: what the benchmark doesn't cover.
-- **The reading** of the outputs.
-
-All of it ran on 2026-11-09, from commit `f6f53a8`, with only these two models and gpt-oss judging.
-How each condition came out:
-- **(a) No gated metric worse, by an interval excluding zero**: passed.
-- **(b) The earlier wins repeat**:
-  - **Passed**: fewer wrong abstentions (0 against 1), and higher coverage of the novel (0.633
-    against 0.261).
-  - **Failed**: faster summaries. The −13.5 s and −1.33 steps a chapter both have intervals that
-    reach zero.
-  - **Why**: gemma4 took the same steps on every chapter in all three runs. gpt-oss's steps depend
-    on how often its replies overrun their limits, and that varies from run to run. The 104 s
-    recorded before was its slowest run.
-- **(c) No error kind that gemma4 makes and gpt-oss doesn't, in 3 answers or 2 summaries**:
-  passed, with one.
-- **(d) Nothing the probe finds worse for gemma4**: failed.
-  - 8 of its 60 abstentions in Spanish, French and German explained what the passages do say,
-    without the no-evidence marker. So the application showed them as answers. None of gpt-oss's
-    did.
-  - In the probe, gemma4 also wrote the first visible word sooner, 0.32 s against 0.64 s.
-- **(e) The real-model checks with gemma4 configured**: not run, since the switch needs (a) to
-  (d).
-
-What would reopen the question: unmarked abstentions no more frequent than gpt-oss's, through the
-`fix/unmarked-abstentions` follow-up, and a speed win that holds across more chapters than the
-dataset's six. A new spec would be needed, since this one is delivered. The reading also found
-gpt-oss making more errors than gemma4 in its multi-section answers, 10 of 15 against 5. The
-judge's scores didn't show that, and they still decide.
+The proof went with those two models. `.specify/bugs/unmarked-abstentions` records it, and the tag
+`v0.13.7` holds it.
 
 ## Cloud models
 
@@ -490,7 +451,7 @@ the abstention check on.
 each with a window of a million tokens, taking the profile's effort and adaptive reasoning. The
 integration tests ran each on an excerpt written for them, five questions it answers, three it
 doesn't, and a short summary, and the quickstart's checks ran on *On Liberty*. What they write
-differently from the local models:
+differently from the local model:
 - **They cite as the app asks**, `[1]`, where `gpt-oss` writes `【3】`. Every citation resolved,
   none was invented, and each answer cited the passage that holds its answer.
 - **Haiku abstains in words.** Sonnet and Opus opened all three unanswerable replies with the
@@ -806,7 +767,7 @@ plus the drafts'. A model that judges text favors its own ("LLM Evaluators Recog
 Their Own Generations", 2024), so the synthesizer is never a member. It also favors the answer it
 reads first ("Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena", 2023): the answers reach it
 under letters, in an order drawn for each request, without their models' names, and the order is
-recorded. Their lengths can't be hidden, so the benchmark's rows are read for it. A member's
+recorded. Their lengths can't be hidden. A member's
 reasoning is never sent: it isn't part of its answer, and would multiply what is sent.
 
 **No score is shown.** Nothing scores, ranks or votes on the members' answers: a score from a model
@@ -865,26 +826,6 @@ case that runs two models of one provider as members at once was skipped on 2026
 provider's allow-list in `.env` held one model. Until it runs, a failure there would fall back to
 a client for each member, which changes how every provider is built.
 
-**Benchmarks measure local ensembles only.** A cloud model has no digest and no seed (Cloud
-models), so an ensemble variant names local models with a profile, and a cloud name is refused
-before the run starts. The run compares `gemma4:12b` and `qwen3.5:9b` answering, `gpt-oss:20b`
-synthesizing, with each of the three alone, every variant at a 16K window, the local synthesizer's
-8K being too small for two answers beside the passages. The decisive comparison is with
-`gpt_oss_20b`, the synthesizer alone, both written by the judge's own model; the comparisons with
-the members favor the ensemble through that model, and are read so. **The rule, fixed before the run**:
-the README may say the ensemble answers or summarizes better than `gpt_oss_20b` only when at least
-one of the kind's metrics is better, by a paired bootstrap interval that excludes zero, and none is
-worse. The run (`docs/benchmark-results.md`, Ensembles) found:
-- **Answers no better.** No metric was better. Language consistency was worse, all of it the
-  panel's abstention sentence, in English on five Portuguese questions; it is now written in the
-  members' language (Every member abstaining, above).
-- **Summaries better than `gpt_oss_20b`** in argument coverage and citation traceability, and worse
-  in nothing. They were no different from `gemma4:12b` alone: the gain is mostly gemma4's, on the
-  novel, carried through the synthesis, on six chapters.
-
-So the README claims nothing for answers, and says that the local ensemble summarized better than
-its synthesizer alone, with what that rests on.
-
 **The synthesis on the real models.** Before the stack, the integration tests ran each allowed
 cloud model, `claude-opus-5-5`, `gpt-6.2-sol` and `gemini-4-neon`, and `gpt-oss:20b`, as the
 synthesizer, on answers and summaries written for the test
@@ -914,8 +855,7 @@ place for each model offered, which a request fills in its panel's order, since 
 components when the page is built; with the flag off, nothing of the ensemble is built, and the page and its
 API are as before. A member's log event names its letter, known only once every member has ended:
 a request abandoned before then writes its members' events without one, from whichever thread ends
-last. The benchmark draws each answer's letters from `Random(f"{seed}:{question.id}")`, so that a
-run repeats.
+last.
 
 **Each member in an accordion, named for its model, with its own download.** Each member's answer
 first streamed into a Markdown box labelled with its model, and the members' summaries sat in one
@@ -954,9 +894,6 @@ the tabs, read the code against the spec and found what the unit tests had been 
   that names two models included: it used to stop before the models were known, without naming
   either name. An `ENSEMBLE_ENABLED` that is neither true nor false names no model, so its refusal
   says only that it takes either.
-- **A retrieval or performance experiment refuses an ensemble variant.** It asks no model to answer
-  or summarize, so the variant would run as a single model, or not at all, under a name that says
-  otherwise.
 
 **What the second review changed.** A second `/speckit-converge` found what the first had left:
 - **The Summarization tab's ensemble handler is a generator.** A summary whose page closed while
@@ -965,11 +902,6 @@ the tabs, read the code against the spec and found what the unit tests had been 
   generator stops at its next yield. So the summary service yields its members' progress, and one
   last line before the synthesizer is asked, and the tab yields at each. `summarize()` keeps its
   shape for the command, which an interrupt stops at once.
-- **The benchmark counts the reply check.** gemma4 and qwen3.5 check each answer with a second
-  call, which their provider bills, and the rows counted only the answer: the recorded answer
-  costs of the ensemble and of those two models are lower bounds, said so in
-  `docs/benchmark-results.md`, rather than run again. A single variant's time stays its answer's,
-  as earlier runs recorded it.
 - **The tabs show only what the service says.** The Chat tab counted for itself the answers the
   synthesizer got, and the rebuild's notice searched its report's lines for "(synthesized by "; the
   service now says both (Principle IV). The members' accordions show once the service says they
@@ -998,8 +930,8 @@ failure paths that said less, or other, than what happened:
   request at all, though that request was billed: `ensemble synthesis abandoned` says so. Measured
   on Gradio 6.32 with a throwaway app, a closed page's generator is closed at once, its `finally`
   run, so a closed Summarization page still logs its members.
-- **The benchmark keeps a failed row's tokens, and gives no letters to a synthesis never sent**,
-  as the app does. No recorded run had a failed row, so no figure changes.
+- **The benchmark keeps the tokens of a reply that came back without text**, as the app does. No
+  recorded run had a failed row, so no figure changes.
 - **The Chat tab says the rest**: each failed member in every final status, an abstaining member's
   invented numbers, which `ask` printed, and in the Research tab that no model was asked when
   nothing was retrieved. The all-abstained sentence takes a language given to `ask` in any case, or
@@ -1032,12 +964,10 @@ paths or in the records:
   line in the last status give them too, as a summary's failed attempt does. Unlike a summary's,
   which counts only a cloud model's, they show for a local model too, since an answer's box gives
   every model's tokens.
-- **The benchmark counts what a failure spent.** A member's reply without text, a synthesis's, and
-  a member's summary that failed after finished steps were stored as nothing, so their billed
-  tokens were missing from the member's fields and the row's totals. A single variant's failed
-  summary had null tokens, its error not saying what its steps spent. It is now written as a
-  member's is, through `ChapterSummarizer.write()` with a run of its own, so it counts alike and
-  the ensemble and its baselines compare. No recorded run had a failed row, so no figure changes.
+- **The benchmark counts what a failure spent.** A variant's failed summary had null tokens, its
+  error not saying what its finished steps spent. It is now written through
+  `ChapterSummarizer.write()` with a run of its own, which counts them, as a failed reply that came
+  back without text keeps its own. No recorded run had a failed row, so no figure changes.
 - **A member broken by a bug is logged.** The fourth review wrote every member's event when an
   unexpected error ended the request after the panel. One raised inside a member's own task left
   that member's event unwritten, though its request was sent. It is written now, `failed`, its
@@ -1059,10 +989,6 @@ request does:
   `summarize` with a failed member or the local model alone; or the tab's report and a member's
   box when a summary step hit its token limit. The test for a failed member found the synthesis's
   start line saying "from 1 summaries"; it says "from 1 summary" now.
-- **An ensemble row's time is its synthesis's**, as the code had it, and now the benchmark contract
-  and README say it: a member's run may be shared with the variant that runs its model alone, so
-  its time is its own `seconds`, and a row's `total_seconds` read across variants would show an
-  ensemble as faster than its baseline.
 
 **What the seventh review changed.** A seventh `/speckit-converge` read the design records that the
 earlier ones hadn't, and found only records that said what the code doesn't do. A panel's local
@@ -1247,9 +1173,8 @@ at files. The README's Benchmarks section restores
 both, and `docs/benchmark-results.md` remains the record of what the runs found. The runner, the
 metrics and the report stay, with the unit tests of how they work, which now write their own
 datasets. The tests of the removed files went with them: that the experiments covered every
-comparison of the spec, that each variant was a valid configuration, that the dataset held its 90
-questions, and that the default LLM's confirmation kept the variants and the judge of the
-experiments it came from.
+comparison of the spec, that each variant was a valid configuration, and that the dataset held its
+90 questions.
 
 **nDCG gives credit per quote, against a real ideal order.** Counting chunks made two quotes in one
 chunk unable to reach 1, which penalized large chunks for holding more of the evidence, in the very
@@ -1560,3 +1485,39 @@ shortened. Their reasoning stays in `specs/003-chapter-quiz`, in the assessment 
 the quiz. What it taught that still applies stayed where it applies: the stop on SIGTERM and
 Gradio's cache sweep (Infrastructure), and the Library tab's operation thread (Library
 lifecycle).
+
+## Removed: gemma4 and the qwen LLMs (v0.14.0)
+
+**gemma4:12b, qwen3.5:9b and qwen3:14b were removed in v0.14.0** (`specs/014-one-local-llm`), with
+the benchmark's ensemble variants. They were the local LLMs the benchmarks compared with
+`gpt-oss:20b`, each with its profile in `config/models.yaml`, so that switching to one took a line.
+gemma4:12b came closest, and a rule fixed before its confirmation runs kept `gpt-oss:20b` the
+default (`specs/002-gemma4-default-llm`). The ensemble variants set a panel of gemma4:12b and
+qwen3.5:9b, with `gpt-oss:20b` synthesizing, against each of the three alone
+(`specs/013-llm-ensemble`). On 2026-12-10 the owner decided that gemma4:12b, which wasn't used,
+would go, and that `gpt-oss:20b` would be the only local LLM. What went:
+- **The three profiles.** A configuration or an experiment that names one of the models stops at
+  startup, as any local model without a profile does, and `pull-models --all` pulls `gpt-oss:20b`
+  and the two embedding models.
+- **The devtool `devtools/default_llm.py`**, which ran `specs/002`'s comparison, with its tests and
+  its two experiments, `default_llm_generation` and `default_llm_summarization`.
+- **The reply check's proof**: `tests/integration/test_generation.py` had each local model whose
+  profile checks its replies read those labeled in `tests/integration/abstention_cases.yaml`, and
+  no local model's profile checks them now.
+- **The benchmark's ensemble variants.** A variant that sets `ensemble` is refused as an unknown
+  field, and a result no longer records one: benchmarks run local models only, and one local LLM
+  can't form a panel.
+- **The variants that ran the three models** in `generation`, `summarization` and `performance`,
+  whose last versions, running `gpt-oss:20b` alone, are in `specs/014-one-local-llm/benchmarks/`.
+
+What their failures taught stayed, worded without them, since it still explains code: the marker
+read with any dash and in translation, the marker rule and the reply check, which is on for the
+Claude models (Generation), the summary headings given already translated, a profile's reasoning
+switch, and the language named in the answering prompt. The ensemble in the application stayed too
+(Ensembles): it runs on the cloud models, with `gpt-oss:20b` as a member or the synthesizer when a
+request names it, and needs no second local LLM. The decisions that explained only what went were
+deleted rather than shortened: the default LLM's rule and its conditions, and the entries on the
+benchmark's ensemble variants. `docs/benchmark-results.md` lost the runs that compared the models
+and the local ensemble's. Their reasoning stays in `specs/002-gemma4-default-llm`,
+`specs/013-llm-ensemble` and `.specify/bugs/unmarked-abstentions`, and the code, the profiles and
+both documents as they were are at the tag `v0.13.7`, the last release with the models.
