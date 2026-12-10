@@ -395,9 +395,8 @@ Some models sometimes abstain in words, without the marker: asked who did someth
 that the passages say only "someone". With `check_abstentions: true` in a model's profile in
 `config/models.yaml`, the model reads each reply without the marker again, in one short call,
 and an abstention it finds is shown as one. The request's log counts that call's tokens with the
-reply's. It is on for `gemma4:12b` and `qwen3.5:9b`, where it
-took about a quarter of a second, and for the Claude models (see Cloud models). A check that
-fails, or can't be read, leaves the reply an answer. It can still take a partial answer for an
+reply's. It is on for the Claude models (see Cloud models). A check that fails, or can't be
+read, leaves the reply an answer. It can still take a partial answer for an
 abstention: `docs/decisions.md` has its measurements.
 
 Passages are fitted to the context window before anything is sent, reserving room for the
@@ -437,7 +436,7 @@ removed, and with another change already running, the command is refused before 
 called. Questions and summaries that aren't saved go on as usual. A save cut short is finished or
 undone at the next start. A summary is in the book's language unless `--language` names another,
 and its section headings are given to the model already in that language: asked to translate
-them, `qwen3.5` kept the English ones.
+them, a local model kept the English ones.
 
 Summaries don't use retrieval to pick their material: the top passages for "summarize this"
 would leave out most of a chapter. Every chunk goes through map-reduce instead:
@@ -520,10 +519,10 @@ models at all, such as Gemini 4 Hydrogen, which then fail as rejected. AI Studio
 <https://aistudio.google.com/projects>, shows each project's tier. `GEMINI_MODELS` holds plain
 names, as Google's model pages give them, without `models/`, of Gemini 3 and later: Google's
 profile sends each request a thinking level, which Gemini 2.5, which takes a thinking budget
-instead, and Gemma models refuse, failing every request they get. The level must be one that every
-allowed model takes: the Gemini 4 models take `low`, `medium` and `high`, and none takes
-`minimal`, which passes startup, since Google's description of a model doesn't list its levels,
-and fails every request; the integration tests catch it.
+instead, and some of Google's open models refuse, failing every request they get. The level must
+be one that every allowed model takes: the Gemini 4 models take `low`, `medium` and `high`, and
+none takes `minimal`, which passes startup, since Google's description of a model doesn't list its
+levels, and fails every request; the integration tests catch it.
 
 **What goes where.** The local model stays the default, on every page load and in every command.
 A cloud model answers only a request that picks it: the Model dropdown in the Chat or the
@@ -609,7 +608,7 @@ Tokens are counted with `o200k_base`:
   own tokens.
 - **OpenAI's** models counted 1.015 to 1.018 times the app's estimate on the integration tests'
   prompts, the messages' formatting, so the cap is about 64K of OpenAI's own tokens.
-- **Google's** tokenizer, the one Gemma's models share, isn't shipped: Gemini 4 Neon counted 1.133
+- **Google's** tokenizer, a SentencePiece vocabulary, isn't shipped: Gemini 4 Neon counted 1.133
   to 1.146 times the app's estimate, more than the safety margin absorbs, so the 64K cap is about
   75K of Google's own tokens.
 
@@ -748,21 +747,8 @@ never asks the synthesizer if it hadn't been asked yet, but the members already 
 end, and are billed; an interrupted command stops at once. Anyone who can open the interface, or
 call its API, can spend every key that a request uses (see Deployment notes).
 
-**Measured.** A benchmark compared a local panel, `gemma4:12b` and `qwen3.5:9b` with `gpt-oss:20b`
-synthesizing, with each of the three alone, `gpt-oss:20b` judging (`docs/benchmark-results.md`,
-Ensembles). By the rule fixed before the run, which sets the ensemble against its synthesizer
-alone:
-- **Answers: no better.** No metric was better by an interval that excludes zero. Language
-  consistency was worse, all of it from the sentence of a panel that abstained, then written in
-  English and now in the members' language.
-- **Summaries: better than `gpt-oss:20b` alone** in argument coverage and citation traceability,
-  and worse in nothing, on six chapters. They were no better than `gemma4:12b` alone: most of the
-  gain was on the novel, which gemma4 summarizes far better than `gpt-oss:20b`.
-
-An answer read at least three times the tokens of one model's, and a summary 1.7 times: that run
-left out the tokens of the members' reply checks, which the benchmark's rows count since. The cloud
-panel isn't measured: benchmarks run local models only, so whether it beats one cloud model alone
-is unknown.
+**Not measured.** No benchmark measures an ensemble: benchmarks run local models only, and one
+local LLM can't form a panel. So whether a cloud panel beats one cloud model alone is unknown.
 
 ## Benchmarks
 
@@ -770,8 +756,8 @@ Comparing configurations under controlled conditions is the point of this projec
 benchmarks are a first-class part of it. The runner, the metrics and the report are in
 `app/evaluation`. `benchmarks/` itself is ignored by git: the dataset's last version is in
 `specs/005-markdown-only/benchmarks/`, with the experiment that feature added, `no_reranking` is
-in `specs/007-retrieval-rows/benchmarks/`, `ensemble_generation` and `ensemble_summarization` are in
-`specs/013-llm-ensemble/benchmarks/`, the other experiments' last versions are in commit
+in `specs/007-retrieval-rows/benchmarks/`, `generation`, `summarization` and `performance` are in
+`specs/014-one-local-llm/benchmarks/`, the other experiments' last versions are in commit
 `c7bb785`, and `docs/benchmark-results.md` records what the runs found. The books are never in the
 repository (see the dataset, below). Neither the image nor a mount brings `benchmarks/` into the
 app container, so a run starts by copying it in, and ends by copying the results out before the
@@ -780,12 +766,13 @@ container goes:
 ```bash
 git archive c7bb785 benchmarks/experiments | tar -x           # the experiments
 rm benchmarks/experiments/extraction.yaml                     # a kind that no longer exists
+rm benchmarks/experiments/default_llm_*.yaml                  # a comparison that no longer exists
 cp -r specs/005-markdown-only/benchmarks/. benchmarks/        # the dataset, and markdown_books.yaml
 cp -r specs/007-retrieval-rows/benchmarks/. benchmarks/       # no_reranking.yaml
-cp -r specs/013-llm-ensemble/benchmarks/. benchmarks/         # the two ensemble experiments
+cp -r specs/014-one-local-llm/benchmarks/. benchmarks/        # generation, summarization, performance
 # the three Markdown books go into benchmarks/books (see the dataset, below)
 docker compose cp -a benchmarks app:/app/                     # into the app container
-docker compose exec app book-rag pull-models --all            # every candidate model, about 40 GB
+docker compose exec app book-rag pull-models --all            # gpt-oss:20b and both embedding models, about 15 GB
 docker compose exec app book-rag validate-benchmark           # the books' checksums, then every question
 
 make benchmark EXPERIMENT=retrieval                         # the whole dataset
@@ -801,30 +788,14 @@ The container holds no `.git`, so a result records the code's commit only when i
 docker compose exec app book-rag benchmark benchmarks/experiments/retrieval.yaml --commit "$(git describe --always --dirty)"
 ```
 
-The experiments in that commit:
+The main experiments:
 
-| Experiment      | Compares                                                               | Measures                                                                                  |
+| Experiment      | Variants                                                               | Measures                                                                                  |
 | --------------- | ---------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
 | `retrieval`     | Embedding models, strategies, fusion, rerankers, chunk sizes           | Recall@5, Recall@10, MRR, nDCG@10, context precision and recall                           |
-| `generation`    | The four LLMs, on identical retrieved contexts                         | Faithfulness, correctness, relevance, citation accuracy, language, abstention             |
-| `summarization` | The four LLMs, on chapters with known key points                       | Argument coverage, concepts, consistency, coherence, completeness, citation traceability  |
-| `performance`   | The four LLMs, at 8K and 16K of context                                | Load time, time to first token, speeds, peak memory: the median of 3 runs after a warm-up |
-
-`ensemble_generation` and `ensemble_summarization`, in
-`specs/013-llm-ensemble/benchmarks/experiments/`, compare an ensemble of local models, `gemma4:12b` and `qwen3.5:9b` answering and `gpt-oss:20b`
-synthesizing, with each of the three alone, every variant at a 16K window. A variant's `ensemble`
-block names its panel and its synthesizer, each with a profile in `llm_profiles`, so a cloud model
-is refused before the run starts, and only a `generation` or `summarization` experiment can hold
-one: a retrieval or performance experiment asks no model to answer, and would measure something
-other than the variant's name says. Its members answer every question, or summarize every chapter,
-then the synthesizer writes every final one, then the judge scores them; a member's replies are
-computed once, and shared with the variant that runs its model alone. Its rows hold each member's
-answer or summary, its letter in the synthesis, and every model's tokens, which every row now
-records, a single variant's too, a failed one's included: what a reply without text or a summary's
-finished steps spent before the failure was billed, and counts. Its `total_seconds`, and the other
-time and step keys a single variant's row has, are the synthesis's alone, each member's time being
-its own `seconds`: an ensemble's request takes its slowest member's, then `synthesis_seconds`, so
-compare those, not `total_seconds`, with a single variant's. The setup above copies the two files in with the others.
+| `generation`    | `gpt-oss:20b`'s answers, on the contexts retrieval gives them          | Faithfulness, correctness, relevance, citation accuracy, language, abstention             |
+| `summarization` | `gpt-oss:20b`'s summaries, of chapters with known key points           | Argument coverage, concepts, consistency, coherence, completeness, citation traceability  |
+| `performance`   | `gpt-oss:20b`, at 8K and 16K of context                                | Load time, time to first token, speeds, peak memory: the median of 3 runs after a warm-up |
 
 `markdown_books`, in `specs/005-markdown-only/benchmarks/experiments/`, is a `retrieval`
 experiment with one variant, the default configuration. It ran on two versions of the code and of
@@ -843,7 +814,9 @@ configuration and the checksum of the dataset. Its `packages` are the versions o
 numbers pass through, the judge's `instructor` and `openai` among them, and `installed` lists every
 installed package, so that two runs can be compared down to their last dependency. A sampled run
 says so in `complete: false`.
-`rows.jsonl` grows as rows complete, so a run that dies after hours keeps what it did.
+`rows.jsonl` grows as rows complete, so a run that dies after hours keeps what it did. A generation
+or summarization row records the tokens its model read and wrote, a failed one's too: what a reply
+that came back without text, or a summary's finished steps, spent before the failure counts.
 
 ```bash
 docker compose exec app book-rag benchmark-report benchmarks/results/<run> --baseline <variant>
