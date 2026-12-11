@@ -1743,6 +1743,18 @@ def test_with_the_default_on_the_model_is_still_built_on_the_local_model_and_say
     assert [dropdown.info for dropdown in model_dropdowns(interface)] == [OPENS_ON_THE_ENSEMBLE] * 2
 
 
+def test_with_the_default_on_the_model_is_locked_until_the_opening_picks_the_ensemble(library):
+    """The opening sets the Model whatever it holds, so a pick made before it arrived would be lost
+    (.specify/bugs/page-load-keeps-pick): none can be made until then."""
+    interface, _ = ensemble_interface(library, default=True)
+    chat, summarization = openings(interface)
+
+    opened = [opening.fn()[0] for opening in (chat, summarization)]
+
+    assert [dropdown.interactive for dropdown in model_dropdowns(interface)] == [False, False]
+    assert [(model.value, model.interactive) for model in opened] == [("<ensemble>", True)] * 2
+
+
 def test_a_question_asked_from_the_opened_tab_goes_to_the_panel_and_the_synthesizer(library, tmp_path):
     library.add(tmp_path)
     interface, llms = ensemble_interface(library, default=True)
@@ -1764,6 +1776,9 @@ def test_with_the_default_off_no_tab_opens_on_the_ensemble(library, cloud_interf
     assert openings(interface) == [] and openings(cloud_interface) == []
     assert [dropdown.info for dropdown in model_dropdowns(interface)] == [OPENS_ON_THE_LOCAL_MODEL] * 2
     assert [dropdown.info for dropdown in model_dropdowns(cloud_interface)] == [OPENS_ON_THE_LOCAL_MODEL] * 2
+    # Nothing to wait for, so nothing locked: the Model can be picked from the first draw.
+    assert [dropdown.interactive for dropdown in model_dropdowns(interface)] == [None, None]
+    assert [dropdown.interactive for dropdown in model_dropdowns(cloud_interface)] == [None, None]
 
 
 def endpoint_defaults(interface, name):

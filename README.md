@@ -676,13 +676,14 @@ row of their own, `ensemble`.
 
 **Tabs that open on the ensemble.** With `ENSEMBLE_DEFAULT=true` beside the flag, the Chat and
 Summarization tabs open on Ensemble on every page load, "Panel" and "Synthesizer" showing the
-defaults, and the notice showing what goes to which provider before anything is sent. You can still
-pick another model before asking, and the next page load opens on the ensemble again. Only the page
-does: `ask` and `summarize` keep the local model unless they name another, and so does a call to the
-tabs' HTTP API that names no model, since neither shows a notice. `ENSEMBLE_DEFAULT` takes `true` or
-`false`, `false` when empty or unset; any other value, or `true` without `ENSEMBLE_ENABLED=true`,
-stops the app at startup. `doctor`'s `ensemble` row then ends with "the Chat and Summarization tabs
-open on it".
+defaults, and the notice showing what goes to which provider before anything is sent. "Model" can't
+be picked until the tab has opened on Ensemble, a moment after the page draws: Gradio covers it
+while the tab opens, and it stays locked underneath. You can then pick another model before asking,
+and the next page load opens on the ensemble again. Only the page does: `ask` and `summarize` keep
+the local model unless they name another, and so does a call to the tabs' HTTP API that names no
+model, since neither shows a notice. `ENSEMBLE_DEFAULT` takes `true` or `false`, `false` when empty
+or unset; any other value, or `true` without `ENSEMBLE_ENABLED=true`, stops the app at startup.
+`doctor`'s `ensemble` row then ends with "the Chat and Summarization tabs open on it".
 
 **Another panel for a request.** In a tab, with Ensemble picked, "Panel" and "Synthesizer" start at
 the defaults; a change applies to that tab's requests until the page is loaded again, and the notice

@@ -1052,6 +1052,15 @@ not a setting left on", which constitution 3.2.0 amended for this case alone:
   and an event private to the API picks the ensemble on every load. In the same update, it shows
   the panel, the synthesizer and the notice, so that no request reaches the ensemble before its
   notice shows. A request sent before the page has loaded goes to the local model.
+- **The Model is locked until the tab opens** (`.specify/bugs/page-load-keeps-pick`). The opening
+  sets the Model whatever it holds, so a model picked between the page drawing and the opening's
+  update arriving was replaced by Ensemble. The opening can't skip a pick instead: Gradio's client
+  sends an event's inputs when the event starts, and the opening starts as the page mounts, before
+  any pick, so it would always read the Model's value at build. That value is the local model, which
+  a pick of it couldn't be told apart from anyway. So the Model is built with `interactive=False`
+  when the tabs open on the ensemble, and the opening unlocks it in the same update that picks the
+  ensemble. The lock lives in the browser only: the API's default and what a call may name stay as
+  they were, and a request sent before the page has loaded still goes to the local model.
 - **A mistake stops the app.** `ENSEMBLE_DEFAULT` is the one ensemble setting read with the flag
   off. `true` there, or any value but `true` and `false`, stops the app at startup, as the flag's
   own mistakes do, instead of a setting that does nothing without saying so.

@@ -9,7 +9,10 @@ When the service says the tabs open on the ensemble (ENSEMBLE_DEFAULT), each tab
 with an opening: an event for every page load that picks the ensemble and shows its notice in one
 update. The Model itself is still built on the local model, since Gradio's API takes a component's
 value at build as the default of an input a call leaves out: the page opens on the ensemble, and a
-call that names no model stays local (specs/015-ensemble-default, research.md R3).
+call that names no model stays local (specs/015-ensemble-default, research.md R3). It is built locked,
+and the opening unlocks it: a pick made before the opening arrived would be lost to it, and the
+opening can't tell one apart, since Gradio sends an event's inputs as the page mounts
+(.specify/bugs/page-load-keeps-pick).
 """
 
 from collections.abc import Callable, Sequence
@@ -55,7 +58,8 @@ class ModelChoice:
 
     Attributes:
         model: the model picked; the local one on every page load, unless the tab opens on the
-            ensemble. With the ensemble on, it may be the ensemble, ENSEMBLE_CHOICE.
+            ensemble, when it is locked until the opening picks the ensemble. With the ensemble on,
+            it may be the ensemble, ENSEMBLE_CHOICE.
         fallbacks: the cloud models to ask, in the order chosen, if it fails; shown while a cloud
             model is picked.
         notice: what goes where, shown while a cloud model or the ensemble is picked.
@@ -83,12 +87,14 @@ def build_model_choice(models: ModelChoices, subject: Subject, panels: PanelChoi
     if ensemble:
         choices.append(("Ensemble", ENSEMBLE_CHOICE))
     # Built on the local model even when the tab opens on the ensemble: the API's default (FR-010).
+    # Locked then until the opening, which would overwrite a pick; the lock is the page's alone.
     model = gr.Dropdown(
         label="Model",
         choices=choices,
         value=offered[0].name,
         visible=models.has_cloud(),
         info=_MODEL_INFO[opens],
+        interactive=False if opens else None,
     )
     fallbacks = gr.Dropdown(
         label="If it fails, then",
@@ -173,8 +179,9 @@ def build_model_choice(models: ModelChoices, subject: Subject, panels: PanelChoi
         # The pick and its notice in one update: no request reaches the ensemble before its notice
         # shows, and one sent before the page has loaded goes to the local model (FR-004).
         return (
-            # Its own choices again, so that Gradio finds the value among them.
-            gr.Dropdown(choices=choices, value=ENSEMBLE_CHOICE),
+            # Its own choices again, so that Gradio finds the value among them, and unlocked: from
+            # now on a pick is the user's, and stays.
+            gr.Dropdown(choices=choices, value=ENSEMBLE_CHOICE, interactive=True),
             gr.Dropdown(choices=[], value=[], multiselect=True, visible=False),
             _notice(ensemble_notice_text(panels, default_members, default_synthesizer, subject)),
             gr.Dropdown(visible=True),
