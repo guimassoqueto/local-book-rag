@@ -384,8 +384,11 @@ model for answers and chapter summaries (`specs/008-cloud-llm-providers`). Const
 it an opt-in: the local model stays the default, and a cloud model answers only a request that
 picks it, since a cloud call sends a book's text to a third party. That is the user's choice each
 time, not a setting left on, and the request carries no more than it needs: the question and its
-passages, or the chapter. Embeddings, reranking, benchmarks and judges stay local: a cloud model
-has no digest and no seed, so nothing that the index or a comparison rests on can depend on one.
+passages, or the chapter. One setting departs from it since constitution 3.2.0: `ENSEMBLE_DEFAULT`,
+the owner's choice made once, opens the Chat and Summarization tabs on the ensemble, and nothing
+else (Ensembles, "Tabs that open on the ensemble"). Embeddings, reranking, benchmarks and judges
+stay local: a cloud model has no digest and no seed, so nothing that the index or a comparison
+rests on can depend on one.
 
 **Cloud models are allowed in the environment, with one profile per provider.** Two settings per
 provider, `ANTHROPIC_API_KEY` and `ANTHROPIC_MODELS`, the fewest the owner could set, and read apart
@@ -751,7 +754,9 @@ before.
 
 `specs/013-llm-ensemble`: a panel of two or more models answers a question, or summarizes a chapter,
 each on its own, and a synthesizer outside the panel writes the final answer or summary from theirs.
-Opt-in twice: `ENSEMBLE_ENABLED` offers it, and each request picks it.
+Opt-in twice: `ENSEMBLE_ENABLED` offers it, and each request picks it. Since
+`specs/015-ensemble-default`, the owner can make the second opt-in once, for the tabs alone, with
+`ENSEMBLE_DEFAULT` (below).
 
 **A panel and a synthesizer, in one round.** The owner asked for several models' answers and one
 that writes the final synthesis. Debate, where the members read each other's answers and answer
@@ -1030,6 +1035,33 @@ the owner's panel passed to each command (`quickstart.md` § 3 to § 5, § 7 and
   the logs. On 2026-12-07, after a question to a panel whose Claude member didn't exist, a search
   found no key in the logs, the library or the page Gradio serves, and in the logs no text of the
   question, of either answer, or of 200 lines of the book.
+
+**Tabs that open on the ensemble** (`specs/015-ensemble-default`). The owner asked a question or a
+summary of the ensemble far more often than of one model, and had to pick it again after every page
+load. `ENSEMBLE_DEFAULT=true`, beside the flag, opens both tabs on it, with the default panel and
+synthesizer. It departs from the rule above, and from Cloud models' "the user's choice each time,
+not a setting left on", which constitution 3.2.0 amended for this case alone:
+- **The choice is made once, and only for the page.** The notice says what goes to which provider
+  before anything is sent, so the owner's choice in `.env` can stand in for a pick on each request
+  there. The commands and a call to the tabs' HTTP API keep the local model unless they name
+  another: a command can run from a script, and neither shows a notice before it sends.
+- **A page-load event, not the dropdown's value.** Gradio publishes each component's value at build
+  as the API's default for an input a call leaves out (`get_api_info`, `gradio/blocks.py`). So a
+  Model built on Ensemble would send every API call that names no model to the cloud. A callable
+  value does the same, since Gradio calls it once at build. The Model is built on the local model,
+  and an event private to the API picks the ensemble on every load. In the same update, it shows
+  the panel, the synthesizer and the notice, so that no request reaches the ensemble before its
+  notice shows. A request sent before the page has loaded goes to the local model.
+- **A mistake stops the app.** `ENSEMBLE_DEFAULT` is the one ensemble setting read with the flag
+  off. `true` there, or any value but `true` and `false`, stops the app at startup, as the flag's
+  own mistakes do, instead of a setting that does nothing without saying so.
+- **No benchmark decided it.** Every option produces what it did, and only the one a tab opens on
+  changes. An ensemble of cloud models can't be benchmarked anyway: benchmarks run on local models
+  only.
+- **The Summarization tab opens on `comprehensive`**, the owner's choice, whatever the ensemble's
+  settings, and with no type when the configuration offers none by that name. `summarize` keeps
+  `standard`: the commands' defaults didn't change. `standard` had been the tab's opening type
+  since the first version, and no decision recorded why.
 
 ## Library lifecycle
 
