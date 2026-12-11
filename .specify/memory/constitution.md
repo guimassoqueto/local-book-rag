@@ -13,11 +13,20 @@ pass in its Constitution Check. A change without a plan, such as a bug fix, keep
 
 - Inference is local by default. Embeddings, reranking, benchmarks and their judges always run on
   local models, in Ollama or inside the app. So do answers and chapter summaries, unless the user
-  picks a cloud model for that request.
+  picks a cloud model or the ensemble for that request, or the owner has made the ensemble the
+  default of the Chat and Summarization tabs.
 - A cloud model is offered only when its provider's API key and allowed models are set in the
-  environment. Nothing goes to a provider without the user's choice, and then only what the
-  request needs: the question and its passages, or the chapter being summarized. The key stays in
-  the environment: nothing writes it to the logs, the library or a result.
+  environment. Nothing goes to a provider without the user's choice, made for the request or, for
+  the tabs' default, once in the environment, and then only what the request needs: the question
+  and its passages, or the chapter being summarized. The key stays in the environment: nothing
+  writes it to the logs, the library or a result.
+- The owner makes the ensemble the default of the Chat and Summarization tabs, and of nothing else,
+  with `ENSEMBLE_DEFAULT=true` in the environment, which is refused at startup without
+  `ENSEMBLE_ENABLED=true`. Both tabs then open with the ensemble picked, its panel and synthesizer
+  the defaults from `ENSEMBLE_MEMBERS` and `ENSEMBLE_SYNTHESIZER`, and its notice says what goes to
+  which provider from the moment the page loads, before anything is sent. The user can still pick
+  another model before asking. Unset or `false`, the tabs open on the local model. The commands
+  stay local unless a request names a cloud model or the ensemble.
 - Model names live in configuration: local ones in `config/models.yaml` and in the experiments in
   `benchmarks/experiments/` that override it, cloud ones in their provider's allow-list in the
   environment. The code in `app/` names a model only in a comment or docstring that explains a
@@ -37,15 +46,23 @@ embedding models and retrieval strategies under controlled conditions, without t
 The first version's spec put local-first at the top of its design principles, and asked that
 changing an LLM never require changing business logic. With profiles, switching a model is one
 line, and a model without one fails at startup instead of embedding without its instructions. The
-owner has since chosen to let answers and summaries use a cloud model, and `docs/decisions.md`
-records the departure. A cloud call sends a book's text to a third party, so it happens only when
-the user chooses it, and carries no more than the request needs. A cloud model has no digest or
-seed, so its results can't be reproduced: embeddings, reranking, benchmarks and their judges,
-which the index, every search and every comparison rest on, stay local. With one profile per
-provider, allowing a cloud model takes one name in the environment.
+owner has since chosen to let answers and summaries use a cloud model, and then to let the tabs
+open on the ensemble, and `docs/decisions.md` records each departure. A cloud call sends a book's
+text to a third party, so it happens only when the user chooses it, and carries no more than the
+request needs. For the tabs only, the owner's choice, made once in `.env`, replaces the pick on
+each request: the notice on the page says where a request goes before it is sent, and the
+setting is off unless set, so a deployment that doesn't set it works as before. The commands keep
+the pick on each request, since a command can run from a script, where nobody reads a notice
+before it sends. A cloud model has no digest or seed, so its results can't be reproduced:
+embeddings, reranking, benchmarks and their judges, which the index, every search and every
+comparison rest on, stay local. With one profile per provider, allowing a cloud model takes one
+name in the environment.
 
-**Check.** The plan sends nothing to a cloud provider unless the user picked one of its models for
-the request, and then only what the request needs. Embeddings, reranking, benchmarks and judges
+**Check.** The plan sends nothing to a cloud provider unless the user picked one of its models or
+the ensemble for the request, or the request comes from a tab that `ENSEMBLE_DEFAULT` opened on the
+ensemble, with its notice shown from page load, and then only what the request needs. Without
+`ENSEMBLE_DEFAULT`, both tabs open on the local model, and no command defaults to a cloud model or
+the ensemble. Embeddings, reranking, benchmarks and judges
 stay on local models. Without a provider's key and allowed models in the environment, the app
 works as if the provider didn't exist, and nothing writes a key to the logs, the library or a
 result. A local model it adds or switches to is named only in configuration and gets a profile; a
@@ -297,4 +314,4 @@ first finds out from `docs/decisions.md` why it is that way.
   rewords without changing what is required. The ratification date stays, and the amendment date
   is the date of the latest version.
 
-**Version**: 3.1.1 | **Ratified**: 2026-11-08 | **Last Amended**: 2026-12-10
+**Version**: 3.2.0 | **Ratified**: 2026-11-08 | **Last Amended**: 2026-12-11
