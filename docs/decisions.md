@@ -1059,9 +1059,12 @@ not a setting left on", which constitution 3.2.0 amended for this case alone:
   changes. An ensemble of cloud models can't be benchmarked anyway: benchmarks run on local models
   only.
 - **The Summarization tab opens on `comprehensive`**, the owner's choice, whatever the ensemble's
-  settings, and with no type when the configuration offers none by that name. `summarize` keeps
-  `standard`: the commands' defaults didn't change. `standard` had been the tab's opening type
-  since the first version, and no decision recorded why.
+  settings, and with no type when the configuration offers none by that name. A call to the tab's
+  HTTP API that names no type gets `comprehensive` too, since Gradio takes the radio's value at
+  build as its default: only the Model's default is held local, as only the model decides what
+  leaves the machine. `summarize` keeps `standard`: the commands' defaults didn't change.
+  `standard` had been the tab's opening type since the first version, and no decision recorded
+  why.
 
 ## Library lifecycle
 
