@@ -19,7 +19,7 @@ pass in its Constitution Check. A change without a plan, such as a bug fix, keep
   environment. Nothing goes to a provider without the user's choice, made for the request or, for
   the tabs' default, once in the environment, and then only what the request needs: the question
   and its passages, or the chapter being summarized. The key stays in the environment: nothing
-  writes it to the logs, the library or a result.
+  writes it to the logs, the library, the vault or a result.
 - The owner makes the ensemble the default of the Chat and Summarization tabs, and of nothing else,
   with `ENSEMBLE_DEFAULT=true` in the environment, which is refused at startup without
   `ENSEMBLE_ENABLED=true`. Both tabs then open with the ensemble picked, its panel and synthesizer
@@ -64,11 +64,11 @@ ensemble, with its notice shown from page load, and then only what the request n
 `ENSEMBLE_DEFAULT`, both tabs open on the local model, and no command defaults to a cloud model or
 the ensemble. Embeddings, reranking, benchmarks and judges
 stay on local models. Without a provider's key and allowed models in the environment, the app
-works as if the provider didn't exist, and nothing writes a key to the logs, the library or a
-result. A local model it adds or switches to is named only in configuration and gets a profile; a
-cloud model is named only in its provider's allow-list, and the provider gets a profile. Whatever
-has to differ between models is a profile setting, not a condition in code. A setting it adds is
-validated at startup like the rest.
+works as if the provider didn't exist, and nothing writes a key to the logs, the library, the
+vault or a result. A local model it adds or switches to is named only in configuration and gets
+a profile; a cloud model is named only in its provider's allow-list, and the provider gets a
+profile. Whatever has to differ between models is a profile setting, not a condition in code. A
+setting it adds is validated at startup like the rest.
 
 ### II. The library is never at risk
 
@@ -84,10 +84,20 @@ validated at startup like the rest.
   next start.
 - Destructive operations are confirmed in the service layer, so Gradio and the commands ask for
   the same thing: the book's ID to remove it, `RESET INDEX`, `DELETE EVERYTHING`.
-- Nothing is kept in a volume or a host folder. The app container holds the library and its
-  logs, ChromaDB's the vectors and Ollama's the models, so pruning the containers leaves no data
-  behind. Removing or recreating a container deletes what it held, so whatever does either says
-  so. The library is reset inside the application, which touches no model.
+- Nothing is kept in a volume or a host folder, except the Obsidian vault below. The app container
+  holds the library and its logs, ChromaDB's the vectors and Ollama's the models, so pruning the
+  containers leaves none of the library behind. Removing or recreating a container deletes what it
+  held, so whatever does either says so. The library is reset inside the application, which
+  touches no model.
+- The Obsidian vault is the one host folder: the one `OBSIDIAN_VAULT` names in the environment,
+  mounted into the app container only when it is set. It holds the answers and summaries the owner
+  saved, and nothing else. Only the vault export writes into it, and only when the owner saves.
+  Nothing in the library reads it or depends on it, and removing a book, `reset-index`,
+  `reset-everything` and `reindex-all` leave it as it is. The app deletes nothing in it: the one
+  file it overwrites is a summary note, when the owner saves a newer summary of the same book,
+  chapter and summary type. A note is written whole or not at all, so a crash leaves the old note
+  or the new one, never part of one. Unset, nothing is mounted, and the app works as if the vault
+  didn't exist.
 - Benchmarks run in `benchmarks/workspace`, on their own files and `bench_*` collections, and
   never touch the real library.
 
@@ -99,14 +109,26 @@ records the departure. `make up` then empties the library after any change to th
 `config/`, which is easy to miss. The journal rule comes from a real failure: a catch-all
 `finally` once closed entries for work that had failed, and left half-deleted books with nothing
 to finish the job. Experiments index, clear and rebuild their workspaces at will, which is safe
-only because nothing they do can reach the library.
+only because nothing they do can reach the library. The vault is a second departure, which
+`docs/decisions.md` records too. A downloaded answer or summary is one loose file at a time, and
+one kept only in the container is erased by the next `make up`. The free Obsidian app reads only a
+local folder, where the vault keeps the owner's answers and summaries together, by book and
+chapter, and linked to each other. It holds the owner's notes, not the library's data: pruning the
+containers still leaves none of the library behind, and the notes stay until the owner deletes
+them. So nothing the library does can delete a note. A summary note is overwritten only by a newer
+summary of the same chapter and type, which the owner asked for by saving it, and a note written
+whole or not at all never leaves Obsidian reading half of one.
 
 **Check.** Every change the plan makes to the books, the catalog or the index runs inside a
 journaled operation, and the plan says what a crash at each step leaves behind and how recovery
 finishes or undoes it. Books stay identified by their checksum. Anything it deletes is confirmed
-in the service. It mounts no volume and no host folder. No step, script or document of it removes
-or recreates a container without saying what that deletes, and benchmark code reaches nothing
-outside `benchmarks/workspace` and the `bench_*` collections.
+in the service. It mounts no volume and no host folder other than the vault, and the vault only
+when `OBSIDIAN_VAULT` is set. Nothing but the vault export writes into the vault, nothing in the
+library reads it, no operation deletes a file in it, and the only file overwritten in it is a
+summary note replaced by a newer summary of the same book, chapter and type. A note is written
+whole or not at all, and without `OBSIDIAN_VAULT` the app works as if the vault didn't exist. No
+step, script or document of it removes or recreates a container without saying what that deletes,
+and benchmark code reaches nothing outside `benchmarks/workspace` and the `bench_*` collections.
 
 ### III. Index integrity
 
@@ -314,4 +336,4 @@ first finds out from `docs/decisions.md` why it is that way.
   rewords without changing what is required. The ratification date stays, and the amendment date
   is the date of the latest version.
 
-**Version**: 3.2.0 | **Ratified**: 2026-11-08 | **Last Amended**: 2026-12-11
+**Version**: 3.3.0 | **Ratified**: 2026-11-08 | **Last Amended**: 2026-12-11
