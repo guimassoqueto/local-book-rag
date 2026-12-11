@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from app.config.loader import load_settings
-from app.config.settings import EnvironmentSettings, Settings, read_ensemble_settings
+from app.config.settings import EnvironmentSettings, Settings, read_ensemble_settings, read_vault_settings
 from app.embeddings.factory import create_embedding_provider
 from app.generation.anthropic_provider import AnthropicCloud
 from app.generation.choices import ModelChoices
@@ -35,9 +35,11 @@ from app.services.recovery_service import LibraryGuard
 from app.services.reset_service import ResetService
 from app.services.retrieval_service import RetrievalService
 from app.services.summary_service import JournaledSummaries, SummaryService
+from app.services.vault_service import VaultService
 from app.storage.catalog import BookCatalog
 from app.storage.chroma import ChromaServer
 from app.storage.repositories import OriginalDocuments, ProcessedDocuments, SummaryDocuments
+from app.storage.vault import VaultFolder
 from app.utils.logging import configure_logging, get_logger, log_event
 from app.utils.ollama_runtime import OllamaRuntime
 from app.utils.tokenization import create_token_counter
@@ -77,6 +79,8 @@ class Container:
     # summarize --save, under the library lock (.specify/bugs/summaries-journal). A container built by
     # hand, as a test builds one, has none unless it saves.
     saved_summaries: SummaryService | None = None
+    # The owner's Obsidian vault, off unless OBSIDIAN_VAULT is set (specs/016-obsidian-vault).
+    vault: VaultService = field(default_factory=VaultService.off)
 
 
 def build_container(console_logs: bool = False) -> Container:
@@ -109,14 +113,18 @@ def assemble(
         settings: the configuration.
         environment: the services and directories.
         collection_prefix: what this library's ChromaDB collections start with.
-        environ: where the cloud providers' settings and the ensemble's are read; none offers no
-            cloud model, and no ensemble.
+        environ: where the cloud providers' settings, the ensemble's and the vault's are read; none
+            offers no cloud model, no ensemble and no vault.
 
     Raises:
         ConfigurationError: cloud_profiles names a provider kind the app doesn't implement, or a
             provider's models are allowed without a profile, or the ensemble's settings break a
-            rule (specs/013-llm-ensemble). Nothing contacts a provider.
+            rule (specs/013-llm-ensemble). Nothing contacts a provider. Or the vault is set but isn't
+            a folder the app can write to, or TZ names no zone (specs/016-obsidian-vault): checked
+            without writing anything into the vault.
     """
+    vault_settings = read_vault_settings(environ or {})
+    vault_folder = VaultFolder.open(vault_settings.directory) if vault_settings.directory is not None else None
     runtime = OllamaRuntime(environment.ollama_base_url, settings.ollama.request_timeout_seconds)
     chroma = ChromaServer(environment.chroma_host, environment.chroma_port)
     root = environment.data_dir
@@ -153,11 +161,23 @@ def assemble(
     )
     ensemble_summaries = EnsembleSummarizer(settings, summarizer, panels)
     questions = QuestionAnsweringService(settings, retrieval, models)
+    ensemble_answers = EnsembleAnswering(settings, questions, panels)
+    vault = VaultService.off()
+    if vault_folder is not None:
+        vault = VaultService(
+            vault_folder,
+            catalog,
+            summarizer,
+            ensemble_summaries,
+            questions,
+            ensemble_answers,
+            timezone=vault_settings.timezone,
+        )
     return Container(
         settings=settings,
         environment=environment,
         runtime=runtime,
-        health=HealthService(settings, runtime, chroma, indexes, models=models, panels=panels),
+        health=HealthService(settings, runtime, chroma, indexes, models=models, panels=panels, vault=vault),
         indexes=indexes,
         books=BookService(data, guard, ingestion, indexes, settings.uploads.max_size_mb * 2**20),
         library=LibraryService(data, guard, ingestion, indexes, summarizer),
@@ -167,9 +187,10 @@ def assemble(
         summaries=summarizer,
         models=models,
         panels=panels,
-        ensemble_answers=EnsembleAnswering(settings, questions, panels),
+        ensemble_answers=ensemble_answers,
         ensemble_summaries=ensemble_summaries,
         saved_summaries=SummaryService(guard, summarizer, ensemble_summaries),
+        vault=vault,
     )
 
 

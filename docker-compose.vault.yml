@@ -1,0 +1,13 @@
+# The Obsidian vault, mounted only when OBSIDIAN_VAULT is set: `make up` adds this file then
+# (specs/016-obsidian-vault, research.md R1). The one host folder the constitution allows
+# (Principle II). A missing folder is refused, not created.
+services:
+  app:
+    volumes:
+      - type: bind
+        source: "${OBSIDIAN_VAULT:?OBSIDIAN_VAULT is empty: set it in .env, or run make up without the vault}"
+        target: /app/vault
+        bind:
+          create_host_path: false
+    environment:
+      VAULT_DIR: /app/vault

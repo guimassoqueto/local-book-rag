@@ -1247,6 +1247,29 @@ def test_an_answer_without_sources_has_no_sources_section(settings):
     assert file.text == "# Why?\n\nThe passages don't say.\n\n---\n\nWritten by `fake-llm`, a local model.\n"
 
 
+def test_an_answers_file_says_which_numbers_it_cites_no_passage_has_as_the_tab_does(settings):
+    questions = service(settings, FakeLLM(["You give it up [1][6], and [9] too."]))
+    answer = questions.answer("Why?", RetrievalFilters())
+
+    file = questions.answer_file(answer)
+
+    assert file.text == (
+        f"# Why?\n\nYou give it up [1][6], and [9] too.\n\n## Sources\n\n- [1] {answer.citations[0].reference}"
+        "\n\n⚠️ The model cited sources that don't exist: 6, 9.\n\n---\n\nWritten by `fake-llm`, a local model.\n"
+    )
+
+
+def test_an_answer_citing_only_numbers_no_passage_has_says_so_without_a_sources_section(settings):
+    questions = service(settings, FakeLLM(["You give it up [6]."]))
+
+    file = questions.answer_file(questions.answer("Why?", RetrievalFilters()))
+
+    assert file.text == (
+        "# Why?\n\nYou give it up [6].\n\n⚠️ The model cited sources that don't exist: 6.\n\n---\n\n"
+        "Written by `fake-llm`, a local model.\n"
+    )
+
+
 def test_a_members_file_names_its_model_after_the_question_cut_at_a_word(settings):
     questions = service(settings, FakeLLM(["You give it up [1]."]))
     answer = questions.answer("Why " * 40 + "?", RetrievalFilters())

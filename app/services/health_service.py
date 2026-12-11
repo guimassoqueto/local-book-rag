@@ -8,6 +8,7 @@ from app.errors import BookRagError
 from app.generation.choices import ModelChoices
 from app.generation.ensemble import PanelChoices
 from app.services.index_service import IndexService
+from app.services.vault_service import VaultService
 from app.storage.chroma import ChromaServer
 from app.utils.gpu import GpuStatus, query_gpu
 from app.utils.ollama_runtime import ModelInfo, OllamaRuntime
@@ -32,6 +33,7 @@ class HealthService:
         gpu_probe: Callable[[], GpuStatus | None] = query_gpu,
         models: ModelChoices | None = None,
         panels: PanelChoices | None = None,
+        vault: VaultService | None = None,
     ) -> None:
         self._settings = settings
         self._runtime = runtime
@@ -40,6 +42,7 @@ class HealthService:
         self._gpu_probe = gpu_probe
         self._models = models
         self._panels = panels
+        self._vault = vault
 
     def run(self, inference: bool = False, providers: bool = False) -> list[CheckResult]:
         """Run every check, without stopping at the first failure.
@@ -52,13 +55,16 @@ class HealthService:
                 setting only gets a failing row, with no request.
 
         With the ensemble on, a row names its default panel and synthesizer, from the settings
-        (specs/013-llm-ensemble, FR-027).
+        (specs/013-llm-ensemble, FR-027). A row after it says whether the Obsidian vault is set
+        (specs/016-obsidian-vault).
         """
         checks = [self._ollama, self._chromadb, self._llm_model, self._embedding_model, self._gpu, self._index]
         if inference:
             checks += [self._embedding_inference, self._llm_inference]
         if self._panels is not None and self._panels.enabled:
             checks.append(self._ensemble)
+        if self._vault is not None:
+            checks.append(self._vault_row)
         results = [self._guarded(check) for check in checks]
         if providers and self._models is not None:
             rows = self._models.setting_problems() + self._models.check()
@@ -140,6 +146,14 @@ class HealthService:
         synthesizer = f"{options.synthesizer.name} ({options.synthesizer.provider_label})"
         opening = "; the Chat and Summarization tabs open on it" if self._panels.opens_tabs else ""
         return CheckResult("ensemble", True, f"members {members}; synthesizer {synthesizer}{opening}")
+
+    def _vault_row(self) -> CheckResult:
+        """Whether the vault is set. Startup already refused one the app can't write to, without
+        writing into it; this contacts nothing and writes nothing either."""
+        if not self._vault.enabled:
+            return CheckResult("vault", True, "not set: the Chat and Summarization tabs offer downloads")
+        detail = f"writable at {self._vault.root} (OBSIDIAN_VAULT on the host); times in {self._vault.zone}"
+        return CheckResult("vault", True, detail)
 
 
 def _describe(info: ModelInfo) -> str:

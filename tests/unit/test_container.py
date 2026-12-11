@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 
 import pytest
 
@@ -221,3 +222,64 @@ def test_with_the_flag_off_the_ensemble_is_off_and_everything_else_is_built_as_t
     assert container.questions._models is container.models
     assert container.summaries._models is container.models
     assert client.calls == 0
+
+
+# The Obsidian vault (specs/016-obsidian-vault, contracts/configuration.md, Startup).
+
+
+def test_without_an_environment_as_a_benchmark_builds_it_there_is_no_vault(settings, tmp_path, client):
+    container = assemble(settings, EnvironmentSettings(data_dir=tmp_path))
+
+    assert not container.vault.enabled
+
+
+def test_a_folder_the_app_can_write_to_is_the_vault_and_startup_writes_nothing_into_it(settings, tmp_path, client):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+
+    container = assemble(
+        settings, EnvironmentSettings(data_dir=tmp_path / "data"), environ={"VAULT_DIR": str(vault), "TZ": "UTC"}
+    )
+
+    assert container.vault.enabled and container.vault.root == str(vault) and container.vault.zone == "UTC"
+    assert list(vault.iterdir()) == []
+
+
+def test_an_empty_vault_setting_is_no_vault(settings, tmp_path, client):
+    container = assemble(settings, EnvironmentSettings(data_dir=tmp_path), environ={"VAULT_DIR": "  "})
+
+    assert not container.vault.enabled
+
+
+def test_a_vault_that_isnt_a_folder_stops_startup(settings, tmp_path, client):
+    (tmp_path / "file").write_text("")
+    for path in (tmp_path / "missing", tmp_path / "file"):
+        with pytest.raises(ConfigurationError) as raised:
+            assemble(settings, EnvironmentSettings(data_dir=tmp_path / "data"), environ={"VAULT_DIR": str(path)})
+
+        assert str(raised.value) == (
+            f"The vault, VAULT_DIR={path}, isn't a folder. Set OBSIDIAN_VAULT in .env to an existing folder, and run "
+            "make up."
+        )
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="root writes whatever the mode says")
+def test_a_vault_the_app_cant_write_to_stops_startup_naming_its_user(settings, tmp_path, client):
+    vault = tmp_path / "vault"
+    vault.mkdir(mode=0o555)
+    try:
+        with pytest.raises(ConfigurationError) as raised:
+            assemble(settings, EnvironmentSettings(data_dir=tmp_path / "data"), environ={"VAULT_DIR": str(vault)})
+    finally:
+        vault.chmod(0o755)
+
+    assert str(raised.value) == (
+        f"The vault, VAULT_DIR={vault}, can't be written to by the app's user (uid {os.getuid()}). Give that user "
+        "the folder on the host (chown), or set APP_UID and APP_GID in .env to its owner's, and run make up."
+    )
+    assert list(vault.iterdir()) == []
+
+
+def test_a_zone_the_container_doesnt_know_stops_startup(settings, tmp_path, client):
+    with pytest.raises(ConfigurationError, match="TZ=Nowhere/Land names no time zone"):
+        assemble(settings, EnvironmentSettings(data_dir=tmp_path), environ={"TZ": "Nowhere/Land"})

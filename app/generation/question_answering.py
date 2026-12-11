@@ -218,6 +218,12 @@ def abstention_checked(
     return replace(reply, insufficient_evidence=verdict.group(1).upper() == "NO"), check
 
 
+def invented_note(numbers: Sequence[int]) -> str:
+    """What is said under an answer's sources when the model cited numbers that match no passage it was
+    given: in the tab, in the download and in a vault note alike (specs/016-obsidian-vault, SC-008)."""
+    return f"⚠️ The model cited sources that don't exist: {', '.join(str(number) for number in numbers)}."
+
+
 class QuestionAnsweringService:
     def __init__(self, settings: Settings, retrieval: RetrievalService, models: ModelChoices) -> None:
         self._settings = settings
@@ -236,8 +242,9 @@ class QuestionAnsweringService:
         found nothing.
 
         The file has left the tab behind, so it carries what the tab shows around the answer: the
-        question as its title, the sources it cites, which its numbers point to, and a closing note
-        naming the model that wrote it.
+        question as its title, the sources it cites, which its numbers point to, the numbers that
+        point to no passage, which the tab warns of too, and a closing note naming the model that
+        wrote it.
 
         Args:
             answer: the answer.
@@ -251,6 +258,8 @@ class QuestionAnsweringService:
         if answer.citations:
             sources = "\n".join(f"- [{citation.number}] {citation.reference}" for citation in answer.citations)
             blocks.append(f"## Sources\n\n{sources}")
+        if answer.invented_citations:
+            blocks.append(invented_note(answer.invented_citations))
         blocks += ["---", note or f"Written by `{answer.model}`, {self.origin_of(answer.provider)}."]
         question = name_part(answer.question)
         head = f"answer_{question}" if question else "answer"

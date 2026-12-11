@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Self
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import (
     BaseModel,
@@ -409,3 +410,39 @@ def _switch(environ: Mapping[str, str], name: str) -> bool:
     if value.casefold() != "true":
         raise ConfigurationError(f"{name} is '{value}': it takes true or false.")
     return True
+
+
+@dataclass(frozen=True)
+class VaultSettings:
+    """The Obsidian vault's two settings, read from the environment apart from everything else, as
+    the ensemble's are, so that a benchmark's recorded configuration stays as it is
+    (specs/016-obsidian-vault, research.md R2 and R6).
+
+    Attributes:
+        directory: the vault inside the container, which Compose mounts from `OBSIDIAN_VAULT` on the
+            host and names in `VAULT_DIR`. None when unset, empty or blank: no vault.
+        timezone: the zone of the dates in the vault's note names and properties, from `TZ`. None
+            when unset or empty: UTC.
+    """
+
+    directory: Path | None = None
+    timezone: str | None = None
+
+
+def read_vault_settings(environ: Mapping[str, str]) -> VaultSettings:
+    """Read `VAULT_DIR` and `TZ`. Whether the folder exists and can be written to is checked when the
+    container is assembled, which knows the app's user.
+
+    Raises:
+        ConfigurationError: `TZ` names no time zone the container knows.
+    """
+    directory = (environ.get("VAULT_DIR") or "").strip()
+    timezone = (environ.get("TZ") or "").strip()
+    if timezone:
+        try:
+            ZoneInfo(timezone)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ConfigurationError(
+                f"TZ={timezone} names no time zone. Use a name such as America/Sao_Paulo, or leave it empty for UTC."
+            ) from None
+    return VaultSettings(Path(directory) if directory else None, timezone or None)

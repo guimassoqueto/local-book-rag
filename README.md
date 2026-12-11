@@ -47,6 +47,10 @@ the platform, never issues); `bd metrics off` turns them off.
 Set `APP_UID` and `APP_GID` in `.env` if your user isn't 1000. Files copied into the app container
 with `docker compose cp` keep your IDs, and the app can write only to what its own user owns.
 
+To keep answers and summaries in an Obsidian vault, set `OBSIDIAN_VAULT` in `.env` to an existing
+folder that your user, `APP_UID`, owns, and `TZ` to your time zone, then run `make up` (see Obsidian
+vault). Left empty, the tabs offer downloads instead.
+
 On commit, the pre-commit hook fixes the staged files (trailing whitespace, final
 newline, `ruff check --fix`, `ruff format`) and re-stages the fixes, so the commit only
 fails on issues that cannot be fixed automatically. The commit message must be a
@@ -131,8 +135,10 @@ The interface is at <http://localhost:7860>. `docker compose exec app book-rag d
 | `make speckit-upgrade`  | Regenerate Spec Kit's skills and scripts for a new version  |
 | `make reinstall`        | Delete `.venv` and run `make install` again                 |
 
-Nothing is kept in a volume or a host folder. Each container holds its own data: the app has the
-library and its logs, ChromaDB the vectors, and Ollama the models. `docker compose stop`, `start`
+Nothing is kept in a volume or a host folder, except the Obsidian vault when `OBSIDIAN_VAULT` is set:
+it holds your saved notes, not the library, and `make up` and `make down` leave it as it is (see
+Obsidian vault). Each container holds its own data: the app has the library and its logs, ChromaDB
+the vectors, and Ollama the models. `docker compose stop`, `start`
 and `restart` keep all of it. Removing a container deletes what it held, whether `make down` removes
 it or `make up` recreates it after a rebuild:
 
@@ -150,8 +156,8 @@ The Gradio interface at <http://localhost:7860> has four tabs:
 | Tab           | What it does                                                                        |
 | ------------- | ----------------------------------------------------------------------------------- |
 | Library       | Upload, replace, remove and reindex books, and reset. Shows each book's status, and the progress of each operation |
-| Chat          | Ask about one book, one chapter or several books, and inspect the retrieved passages. With a cloud model set up, pick the model and its fallbacks for the tab |
-| Summarization | Summarize a chapter in any of the types, and download the result as a Markdown file. Its own model choice, as in Chat |
+| Chat          | Ask about one book, one chapter or several books, and inspect the retrieved passages. With a cloud model set up, pick the model and its fallbacks for the tab. Download the final answer as a Markdown file, or save it to the Obsidian vault when one is set |
+| Summarization | Summarize a chapter in any of the types, and download the result as a Markdown file, or save it to the Obsidian vault when one is set. Its own model choice, as in Chat |
 | Research      | The latest question from the inside: the model that answered and any that failed first, each stage's scores, final context, reasoning, tokens, timings, and GPU memory |
 
 Everything in it goes through the same services as the commands. Destructive actions need
@@ -381,10 +387,18 @@ docker compose exec app book-rag ask "What is the harm principle?" --language Po
 docker compose exec app book-rag ask "What is the harm principle?" --model claude-sonnet-5-5
 docker compose exec app book-rag ask "What is the harm principle?" --model gpt-6.2-sol --fallback claude-sonnet-5-5
 docker compose exec app book-rag ask "What is the harm principle?" --ensemble
+docker compose exec app book-rag ask "What is the harm principle?" --book book_001 --vault
 ```
 
 With the ensemble on, `--ensemble` sends a question to a panel of models and a synthesizer (see
-Ensembles).
+Ensembles). `--vault` saves the answer to the Obsidian vault (see Obsidian vault).
+
+Under the final answer, the Chat tab offers "Download the answer", a Markdown file named
+`answer_<the question's words>.md`, for every answer a model wrote, a single model's included: the
+question as its title, the answer, its sources, and a note naming the model. When the model cited a
+number that matches no passage it was given, the file says so under the sources, as the tab does:
+`⚠️ The model cited sources that don't exist: 6.` With the Obsidian vault set, "Save to vault" takes
+its place.
 
 Answers come from the retrieved passages, with numbered citations that resolve to the book,
 chapter and section. When the passages don't hold the answer, the model is told to say so
@@ -470,15 +484,16 @@ them as they were, lists them, and calls no cloud model (see Cloud models). It k
 synthesis too, whichever model the synthesizer was, and its record names the synthesizer and the
 members (see Ensembles).
 
-The Summarization tab doesn't save into the library: its "Download the summary" saves a Markdown
-file on your machine, such as `02-a-era-das-revolucoes_chapter_06_brief.md`, named after the book,
+The Summarization tab doesn't save into the library. Without the Obsidian vault, its "Download the
+summary" saves a Markdown file on your machine, such as `02-a-era-das-revolucoes_chapter_06_brief.md`, named after the book,
 the chapter, the type and the language asked for. The file opens with a title naming the book and
 the chapter, and a line naming the type. Then comes the summary as the tab shows it, with its
 citations and references, and, after a rule, a note naming the model that wrote it: ``Written by
 `gpt-oss:20b`, a local model.``, or which cloud provider's model it was. The browser makes the file
 from the page, so a download works however long after the summary was made, and reaches no
-server. Keeping a summary in the library, where `reindex-all --regenerate-summaries` finds it, is
-`summarize --save`'s.
+server. With the vault set, "Save to vault" takes its place, and keeps the summary in its chapter's
+folder, in place of the last one of its type (see Obsidian vault). Keeping a summary in the library,
+where `reindex-all --regenerate-summaries` finds it, is `summarize --save`'s.
 
 ## Cloud models
 
@@ -735,10 +750,12 @@ order, under the final answer. Each is titled with its model, such as
 so that only the final answer, streamed into the main box, is open. Inside, the member's answer ends
 with its sources, time and tokens: unscored. "Download the answer", under the final answer's
 sources, saves it as a Markdown file, `answer_<the question's words>.md`: the question as its
-title, the answer, its sources, and a note naming the synthesizer and the members it drew on. Each
+title, the answer, its sources, any number it cites that no passage has, and a note naming the
+synthesizer and the members it drew on. Each
 member's "Download this answer" saves that member's the same way, its model's name ending the
-file's. The Chat tab offers these downloads only with the ensemble on, a single model's answer
-included then. The Summarization tab shows each member's summary, with its report line, in an
+file's. The final answer's download is offered whatever the model, and with the Obsidian vault set,
+"Save to vault" takes its place; the members keep their downloads (see Obsidian vault). The
+Summarization tab shows each member's summary, with its report line, in an
 accordion of its own titled with its model, closed until you open it, and its "Download this
 summary" saves it with the model's name ending the file's, even when the synthesizer failed. The
 Research tab shows the synthesis
@@ -766,6 +783,111 @@ call its API, can spend every key that a request uses (see Deployment notes).
 
 **Not measured.** No benchmark measures an ensemble: benchmarks run local models only, and one
 local LLM can't form a panel. So whether a cloud panel beats one cloud model alone is unknown.
+
+## Obsidian vault
+
+With `OBSIDIAN_VAULT` set in `.env` to a folder on this machine, the Chat and Summarization tabs
+put "Save to vault" under the final answer or summary, in place of its download, and `ask --vault`
+and `summarize --vault` save the same way from the commands. The folder is a vault for the free
+Obsidian app: open it there as a vault, and the notes show with their properties and links, without
+any community plugin.
+
+```bash
+docker compose exec app book-rag ask "What is the dual revolution?" --book book_001 --vault
+docker compose exec app book-rag summarize book_001 2 --type brief --vault
+docker compose exec app book-rag summarize book_001 2 --ensemble --save --vault
+```
+
+**Setting it up.** The folder must exist, and belong to the app's user, `APP_UID` (1000 unless
+`.env` says otherwise). `make up` mounts it at `/app/vault` through `docker-compose.vault.yml`,
+which it adds only when the setting holds a path. A path that doesn't exist stops `make up` with
+Compose's `bind source path does not exist`, and a folder the app can't write to stops the app at
+startup, naming its user: a setting is never ignored. Empty, nothing is mounted, and the tabs offer
+their downloads. `TZ`, such as `America/Sao_Paulo`, sets the zone of the dates in the notes' names
+and properties; empty is UTC, and logs and the catalog stay in UTC. Setting or changing either takes
+`make up`, which recreates the app container and empties the library (see Running); the vault is
+never emptied. `make doctor` has a `vault` row, saying where it is and its zone, or that it isn't
+set.
+
+**The layout.** Each book has a folder, named after its title, holding a book note, a folder for
+each chapter, numbered so that they sort in order, and a `Questions` folder:
+
+```text
+<vault>/
+├── Questions/                                      # answers citing several books
+└── A era das revoluções/
+    ├── A era das revoluções.md                     # the book note
+    ├── Questions/                                  # answers citing several of its chapters
+    ├── 01 Front matter/
+    │   └── 01 Front matter.md                      # the chapter note
+    └── 02 A revolução dupla/
+        ├── 02 A revolução dupla.md
+        ├── 02 A revolução dupla - standard summary.md
+        └── 2026-12-11 2201 What is the dual revolution.md
+```
+
+A book's first save makes its folder and every chapter's, with their notes. A later save makes again
+whatever of them is missing, and never changes a note that is there. A name drops what a file
+system or an Obsidian link refuses, `/ \ : * ? " < > | # ^ [ ] %`, and stops at 100 characters.
+
+**The notes.** Each note the app writes has a `book-rag` property saying which kind it is: `book`,
+`chapter`, `summary` or `answer`. A book note holds the title, the author, the language and the
+checksum, and links to each chapter note; a chapter note holds its number and title, and links back
+to its book. A summary note holds exactly what "Download the summary" would have, under properties
+linking its book and its chapter, with its type, the language asked for, the models that wrote it
+(an ensemble's members it drew on, and its synthesizer), when it was saved, and how many statements
+were looked up and left uncited. An answer note holds what "Download the answer" would have, under
+the question, links to each book and chapter it cites, the models, the language asked for, when it
+was saved, and whether it is an abstention. Links are paths from the vault's root, so two books'
+"01 Introduction" never mix.
+
+**Filing an answer.** The first rule that applies decides where it goes:
+
+1. The question named one book and one of its chapters: that chapter's folder.
+2. Every citation is in one chapter: that chapter's folder.
+3. Every citation is in one book: that book's `Questions`.
+4. The citations are in several books: the vault's `Questions`.
+5. Nothing is cited, as in an abstention: the book's `Questions` when the question named one book,
+   otherwise the vault's.
+
+The books and the chapter are those chosen when "Ask" was clicked, kept with the answer: changing
+the dropdowns before saving changes nothing. Each answer is a new note, named by the minute it was
+saved and the question's first words; a second one in the same minute gets ` (2)`.
+
+**Replacing a summary.** A summary replaces the summary note of its type in its chapter's folder,
+whatever its language or model, even after you renamed it: the app finds it by its `summary-type`
+property. The replacement takes your edits to that note with it, so write your own thoughts in the
+chapter note, or in a note of your own, which the app never changes. Every other note stays byte
+for byte as it was.
+
+**Finding a book again.** A book's folder is found by the checksum in its book note, wherever you
+moved it in the vault and whatever you renamed it to. So a book removed and added again, or a
+library emptied by `make up` and rebuilt from the same files, keeps its folder and its notes. A
+chapter's folder is found by the number in its chapter note. Folders whose name starts with a dot,
+such as `.obsidian` and `.trash`, are skipped. Two books with the same title get two folders, the
+second with ` (2)`, and so does a book titled `Questions`, which would otherwise take the vault's.
+
+**What it never does.** The app deletes nothing in the vault, and the only note it overwrites is a
+summary note, by a newer summary of the same chapter and type. A note is written whole or not at
+all, through a hidden temporary file in its folder, `.book-rag-….tmp`, renamed into place: a crash,
+a full disk or a refused permission leaves the old note or none, never part of one. Nothing in the
+library reads the vault, and a save writes nothing into the library: removing or replacing a book,
+`reindex-all`, `reset-index` and `reset-everything` leave the vault as it is. No HTTP endpoint saves
+to it: a script saves through `--vault`, which says where the note went on standard error.
+
+**Refusals.** A save writes nothing, and says why, when:
+
+- its book is no longer in the library: removed, or added again under a new ID since the answer was
+  made. Ask again once it's back.
+- the vault holds two book notes with the book's checksum, or two summaries of the type in the
+  chapter, or two notes of the chapter: the message names both, so that you keep one.
+- no model wrote the answer or the summary: nothing was retrieved, every member of an ensemble found
+  nothing, or its synthesizer failed. The tab's button stays disabled, and `--vault` ends with
+  `Nothing was saved to the vault`, and status 1.
+- the vault isn't set: `--vault` stops before any notice or model call.
+
+In a tab, a refusal shows as an error that stays until dismissed, and the button stays enabled, to
+save again once its cause is fixed.
 
 ## Benchmarks
 
@@ -923,6 +1045,10 @@ first look.
   function, so its Google one, which reads `GEMINI_API_KEY`, never runs.
 - With the ensemble on, one request spends the keys of every provider in its panel and of its
   synthesizer's: a page left open to others lets them spend all of them (see Ensembles).
+- The Obsidian vault is the one host folder the stack mounts, and only when `OBSIDIAN_VAULT` is set,
+  through `docker-compose.vault.yml`, which `make up` adds. The app writes into it only when you
+  save, as `APP_UID`, and deletes nothing there. `make up` and `make down` leave it as it is. A
+  plain `docker compose up`, without the second file, starts the app without the vault.
 - `config/` is copied into the image, and nothing mounts it. `make up` applies a change by
   rebuilding, which empties the library (see Running). To keep the library, copy the change in
   and restart: `docker compose cp config/. app:/app/config`, then `docker compose restart app`.
@@ -946,7 +1072,9 @@ and `GEMINI_MODELS` for Google, read apart from the rest, so that nothing that r
 configuration, such as a benchmark's result, holds a key. A cloud model takes `config/generation.yaml`'s token limits but not its temperature; the rest
 of its settings are its provider's profile. The ensemble's four settings, `ENSEMBLE_ENABLED`,
 `ENSEMBLE_MEMBERS`, `ENSEMBLE_SYNTHESIZER` and `ENSEMBLE_DEFAULT`, are read apart from the rest too,
-and checked at startup, the panel against the models offered (see Ensembles).
+and checked at startup, the panel against the models offered (see Ensembles). So are the vault's,
+`OBSIDIAN_VAULT`, which Compose mounts as `VAULT_DIR`, and `TZ`: a vault the app can't write to, or
+a zone that doesn't exist, stops it at startup (see Obsidian vault).
 
 ## Layout
 
@@ -960,7 +1088,7 @@ app/
   retrieval/       # dense, BM25, fusion, reranking and the pipeline around them
   generation/      # the LLM providers, local and cloud, the model choices, questions, summaries, prompts and citations,
                    # and the ensemble: its panels, its answers and its summaries
-  storage/         # the catalog in SQLite, ChromaDB, and the library's files
+  storage/         # the catalog in SQLite, ChromaDB, the library's files, and the Obsidian vault's folder
   services/        # the operations: what both Gradio and the commands call
   interface/       # the Gradio tabs, as thin as they can be
   evaluation/      # the dataset, the metrics and the experiment runner

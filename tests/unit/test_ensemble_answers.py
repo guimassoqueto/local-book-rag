@@ -916,6 +916,15 @@ def test_the_final_answers_file_names_the_synthesizer_and_the_members_in_the_pan
     )
 
 
+def test_the_final_answers_file_says_which_numbers_it_cites_no_passage_has(settings):
+    a, b = cloud("fc-a", ["Alpha [1]."]), cloud("fc-b", ["Beta [2]."])
+    service, _ = ensemble(settings, [a, b], cloud("fc-c", ["The final [1][9]."]))
+
+    file = service.answer_file(service.answer(QUESTION, RetrievalFilters()))
+
+    assert "\n\n⚠️ The model cited sources that don't exist: 9.\n\n---\n\nSynthesized by `fc-c`" in file.text
+
+
 def test_the_local_models_file_names_the_members_that_failed(settings):
     a = cloud("fc-a", fail=failure(FailureReason.RATE_LIMITED, "fc-a"))
     b = cloud("fc-b", fail=failure(FailureReason.OUTAGE, "fc-b"))

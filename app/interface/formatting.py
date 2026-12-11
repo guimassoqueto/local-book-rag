@@ -2,6 +2,7 @@
 
 import html
 import math
+import re
 from collections.abc import Sequence
 from typing import Literal
 
@@ -12,10 +13,11 @@ from app.generation.citations import Citation
 from app.generation.ensemble import EnsembleOutcome, MemberOutcome
 from app.generation.ensemble_answers import EnsembleAnswer, MemberAnswer
 from app.generation.ensemble_summaries import EnsembleSummary, MemberSummary
-from app.generation.question_answering import Answer
+from app.generation.question_answering import Answer, invented_note
 from app.generation.summarization import ChapterSummary
 from app.retrieval.base import Passage
 from app.services.library_service import ReindexReport
+from app.services.vault_service import SavedNote
 from app.storage.catalog import Book, IndexRecord
 from app.utils.gpu import GpuStatus
 from app.utils.ollama_runtime import LoadedModel
@@ -97,8 +99,7 @@ def sources_markdown(answer: Answer) -> str:
     elif not answer.citations:
         notes.append("⚠️ This answer cites no source.")
     if answer.invented_citations:
-        numbers = ", ".join(str(number) for number in answer.invented_citations)
-        notes.append(f"⚠️ The model cited sources that don't exist: {numbers}.")
+        notes.append(invented_note(answer.invented_citations))
     return "\n".join([*lines, *(f"\n{note}" for note in notes)])
 
 
@@ -690,8 +691,7 @@ def member_box(member: MemberAnswer) -> str:
         cited = [f"- **[{citation.number}]** {citation.reference}" for citation in answer.citations]
         parts += ["Found no answer in the passages.", "\n".join(cited)]
         if answer.invented_citations:
-            numbers = ", ".join(str(number) for number in answer.invented_citations)
-            parts.append(f"⚠️ The model cited sources that don't exist: {numbers}.")
+            parts.append(invented_note(answer.invented_citations))
     else:
         parts.append(sources_markdown(answer))
     if answer.generation is not None:
@@ -873,3 +873,9 @@ def member_summary_box(member: MemberSummary, models: ModelChoices) -> str:
         failure = member.failure
         return f"⚠️ {summary_attempt_line(failure, models)}" if failure else "⚠️ Failed."
     return f"{summary_report(member.summary, models)}\n\n{member.summary.text}"
+
+
+def saved_status(saved: SavedNote) -> str:
+    """A save's message, as the tab's status line shows it: a path in the vault may hold characters
+    that Markdown would read as formatting (specs/016-obsidian-vault)."""
+    return re.sub(r"([\\`*_{}\[\]<>|~!#])", r"\\\1", saved.message)

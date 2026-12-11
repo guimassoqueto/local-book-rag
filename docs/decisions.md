@@ -35,6 +35,9 @@ the repository no longer has `data/` or `logs/` folders. What it costs:
   running container with `docker compose cp`, since the rebuild that would bring it empties the
   library.
 
+The Obsidian vault is the one exception, since constitution 3.3.0: a host folder the owner names,
+holding the owner's notes and none of the library (see Obsidian vault).
+
 **The app stops on SIGTERM, and Gradio's cache is swept.** The app is the container's first
 process, and ignored the SIGTERM of `docker compose restart` until it was killed 10 s later, so
 Gradio never shut down, and the files in its cache outlived the restart. `serve()` turns SIGTERM
@@ -1074,6 +1077,91 @@ not a setting left on", which constitution 3.2.0 amended for this case alone:
   leaves the machine. `summarize` keeps `standard`: the commands' defaults didn't change.
   `standard` had been the tab's opening type since the first version, and no decision recorded
   why.
+
+## Obsidian vault (`specs/016-obsidian-vault`)
+
+**The vault is the one host folder, by an amendment of the constitution (3.3.0).** A downloaded answer
+or summary was one loose file at a time, and one kept only in the app container went with the next
+`make up`. The free Obsidian app reads only a folder on the owner's machine, so the vault had to be
+one, against Principle II's "nothing is kept in a volume or a host folder". The amendment allows that
+one folder, and only for the owner's notes: nothing in the library reads it, and no library
+operation, `reset-everything` included, touches it. Pruning the containers still leaves none of the
+library behind.
+
+**Saved when the owner asks, not automatically.** Every question and summary would otherwise become a
+note, failed experiments and repeated questions included, and the vault would need the cleanup the
+app is never allowed to do in it. "Save to vault" replaces the download in both tabs, as the owner
+asked, and the members' answers and summaries keep their downloads: they aren't the final word.
+
+**Without a vault, every answer can be downloaded.** Before, the Chat tab offered "Download the
+answer" only with the ensemble on. The owner asked that the tabs offer downloads when no vault is
+set, so a single model's answer gained the download too, and `/ask`'s outputs gained its three
+components.
+
+**A summary replaces the one of its chapter and type, whatever its language or model.** The owner
+asked for one summary per chapter; the type was added because a brief and a standard summary serve
+different readings. The language isn't part of it: a summary in another language replaces the last
+one, since keeping one per language would let stale ones pile up unseen. The note is found by its
+`summary-type` property, not its name, so a note the owner renamed is still the one replaced. The
+replacement takes the owner's edits to that note with it, which the README says: the chapter note,
+which the app never changes, is where the owner's thoughts go.
+
+**Answers are filed by what they cite.** An answer's chapter is the one its citations point to, or the
+one the question named, so it lands beside that chapter's summaries. One that spans chapters goes to
+its book's `Questions`, and one that spans books to the vault's. The filters are kept with the answer
+from the moment "Ask" was clicked: reading the dropdowns at the save would file it by whatever the
+owner chose since. Only resolved citations count, never the numbers a model invented.
+
+**A book is found by its checksum, not its folder's name.** The checksum is the book's identity
+(Principle II), while its ID changes when the library is emptied and rebuilt, which `make up` does
+after any change. The book note carries it, so a folder the owner renamed or moved keeps receiving
+the book's notes. Two book notes with one checksum refuse the save, naming both, rather than pick
+one: picking could replace a summary in a folder the owner meant to retire. The same holds for two
+summaries of one type in a chapter, and two notes of one chapter.
+
+**Nothing is deleted, and a note is written whole or not at all.** A note goes through a hidden
+temporary file in its own folder, synced, then renamed into place: a crash leaves the old note or
+the new one, and Obsidian never reads half of one. A new note takes its name through a hard link,
+which fails rather than replace a file that appeared since the scan; a file system that refuses hard
+links falls back to a check and a rename under a lock. The only file ever removed is the app's own
+temporary file, after a failure.
+
+**Startup checks the vault without writing to it.** A probe file would be a write the owner didn't
+ask for. The check reads the folder's mode instead (`os.access`), and the mount itself refuses a
+missing folder (`create_host_path: false`), so a typo in `OBSIDIAN_VAULT` stops `make up` rather
+than create a folder in the wrong place, or leave the tabs silently without a vault.
+
+**The mount comes from `make up`, through a second Compose file.** Compose can't drop a volume entry
+when a variable is empty, and an empty bind source is an error. `docker-compose.vault.yml` holds the
+mount, and `make up` adds it only when the setting holds a path, as Compose resolves it; nothing of
+`config --environment`, which holds the API keys too, is printed. A plain `docker compose up` starts
+the app without the vault, which is what an unset vault means.
+
+**`TZ` sets the time in the notes, and the properties carry no offset.** An answer note's name starts
+with the minute it was saved, and in UTC an answer saved at 22:00 in São Paulo would carry the next
+day's date. Obsidian's date-time property takes `2020-08-21T10:30:00`, with no offset, so a value
+with one would show as text. Logs, the catalog and benchmarks already write UTC explicitly, so `TZ`
+changes nothing else. A zone the container doesn't know stops it at startup.
+
+**The properties are written by the app, not by PyYAML.** PyYAML writes a date-time with a space,
+`2026-12-11 22:14:05`, and quotes the `T` form as text, where Obsidian writes and expects
+`2026-12-11T22:14:05`. The app writes the frontmatter itself: text and links double-quoted, as
+Obsidian's help asks of links, numbers and checkboxes plain, and lists one item a line, as Obsidian
+writes them. A test reads each note back through YAML.
+
+**An answer's file says which numbers point to no passage.** The tab has always warned, under an
+answer's sources, of a number the model cited that matches no passage it was given, but the download
+left the warning out. Away from the tab, in a download or a vault note, the number then looked like a
+citation whose source was missing. `gpt-oss:20b` ended a Chat answer with `[1][6]`, and no passage
+was the sixth: the note showed `[6]` with nothing to say it pointed nowhere. The file now carries the tab's own line,
+from one function that the tab, the download and the note share.
+
+**Links are paths from the vault's root.** Every book has its "01 Introduction" note, and a link by
+name alone would point at whichever Obsidian found first.
+
+**The save isn't in the HTTP API.** The save's click is private: a script would get no status line
+to say where the note went. Scripts save through `ask --vault` and `summarize --vault`, which check
+the vault before any model call, so no cloud request is spent on an answer that couldn't be kept.
 
 ## Library lifecycle
 

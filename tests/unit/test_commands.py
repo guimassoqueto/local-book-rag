@@ -5,6 +5,7 @@ import dataclasses
 import json
 import logging
 import re
+from datetime import datetime
 from random import Random
 
 import anthropic
@@ -30,6 +31,8 @@ from app.generation.question_answering import QuestionAnsweringService
 from app.generation.summarization import ChapterSummarizer
 from app.services.health_service import CheckResult, HealthService
 from app.services.summary_service import SummaryService
+from app.services.vault_service import VaultService
+from app.storage.vault import VaultFolder
 from tests.fakes import (
     FakeAnthropicClient,
     FakeCloud,
@@ -1455,3 +1458,164 @@ def test_a_panel_or_a_synthesizer_without_the_ensemble_is_refused_by_the_service
 
     assert stopped.value.code == "error: A panel and a synthesizer belong to the ensemble: ask for it to name them."
     assert all(llm.calls == [] for llm in llms.values())
+
+
+# The commands' --vault (specs/016-obsidian-vault, contracts/interface.md, The commands).
+
+VAULT_SAVED = datetime(2026, 12, 11, 22, 14)
+
+
+def with_vault(container, library, root):
+    """The container with the vault in `root`, saving through its own services, the time frozen."""
+    vault = VaultService(
+        VaultFolder(root),
+        library.catalog,
+        container.summaries,
+        container.ensemble_summaries,
+        container.questions,
+        container.ensemble_answers,
+        clock=lambda: VAULT_SAVED,
+    )
+    return dataclasses.replace(container, vault=vault)
+
+
+@pytest.fixture
+def vault_root(tmp_path):
+    root = tmp_path / "vault"
+    root.mkdir()
+    return root
+
+
+def vault_files(root):
+    return sorted(path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file())
+
+
+@pytest.mark.parametrize("argv", [["ask", "Where is the dog?", "--vault"], ["summarize", "book_001", "1", "--vault"]])
+def test_without_a_vault_vault_stops_before_any_notice_or_model_call(container, library, monkeypatch, capsys, argv):
+    asked, llms = ensemble_container(container, library)
+    monkeypatch.setattr(main, "build_container", lambda console_logs=False: asked)
+
+    with pytest.raises(SystemExit) as stopped:
+        main.main([*argv, "--model", "fc-b"])
+
+    assert stopped.value.code == "error: The vault isn't set: set OBSIDIAN_VAULT in .env and run make up."
+    assert capsys.readouterr().err == ""
+    assert all(llm.calls == [] for llm in llms.values())
+
+
+def test_ask_vault_prints_the_answer_as_before_and_where_its_note_went(
+    container, library, capsys, tmp_path, vault_root
+):
+    library.add(tmp_path)
+    asked = with_vault(
+        asking(container, library, ModelChoices.local_only(FakeLLM([LOCAL_ANSWER]))), library, vault_root
+    )
+
+    out, err = run(main._ask, asked, capsys, **ASKED, vault=True)
+
+    assert out.splitlines()[0].strip() == LOCAL_ANSWER
+    [path] = [name for name in vault_files(vault_root) if "2026-12-11 2214" in name]
+    assert err == [f"Saved to the vault: {path}"]
+
+
+def test_ask_vault_with_the_ensemble_saves_its_final_answer(container, library, capsys, tmp_path, vault_root):
+    library.add(tmp_path)
+    asked, _ = ensemble_container(container, library)
+
+    out, err = run(main._ask, with_vault(asked, library, vault_root), capsys, **ASKED, ensemble=True, vault=True)
+
+    assert FINAL in out
+    [path] = [name for name in vault_files(vault_root) if "2026-12-11 2214" in name]
+    assert err[-1] == f"Saved to the vault: {path}"
+    assert 'synthesizer: "fc-c"' in (vault_root / path).read_text(encoding="utf-8")
+
+
+def test_ask_vault_without_a_final_answer_says_nothing_was_saved_after_why(
+    container, library, capsys, tmp_path, vault_root
+):
+    library.add(tmp_path)
+    failure = ModelFailedError("fc-c", "fakecloud", FailureReason.RATE_LIMITED, label="FakeCloud")
+    asked, _ = ensemble_container(container, library, {"fc-c": fake_cloud("fc-c", fail=failure)})
+
+    with pytest.raises(SystemExit) as stopped:
+        main._ask(with_vault(asked, library, vault_root), argparse.Namespace(**ASKED, ensemble=True, vault=True))
+
+    assert stopped.value.code == "Nothing was saved to the vault: no model wrote an answer."
+    err = capsys.readouterr().err.splitlines()
+    assert err[-1] == "fc-c (FakeCloud) failed: it limited the rate; no final answer was written."
+    assert vault_files(vault_root) == []
+
+
+def test_summarize_vault_saves_the_summary_and_says_where(container, library, capsys, tmp_path, vault_root):
+    book = library.add(tmp_path)
+    summarizing = with_vault(container, library, vault_root)
+
+    out, err = run(main._summarize, summarizing, capsys, **SUMMARIZED, book=book.book_id, vault=True)
+
+    assert "Chapter overview" in out
+    assert err[-1] == "Saved to the vault: one/01 One/01 One - brief summary.md"
+    _, again = run(main._summarize, summarizing, capsys, **SUMMARIZED, book=book.book_id, vault=True)
+    assert again[-1] == "Replaced the brief summary in the vault: one/01 One/01 One - brief summary.md"
+
+
+def test_summarize_save_and_vault_keeps_it_in_the_library_then_in_the_vault(
+    container, library, capsys, tmp_path, vault_root
+):
+    book = library.add(tmp_path)
+
+    _, err = run(
+        main._summarize,
+        with_vault(container, library, vault_root),
+        capsys,
+        **(SUMMARIZED | {"save": True}),
+        book=book.book_id,
+        vault=True,
+    )
+
+    assert err[-2].startswith("Saved to ") and err[-1].startswith("Saved to the vault: ")
+    assert len(library.summary_documents.saved()) == 1
+
+
+def test_summarize_vault_with_the_ensemble_saves_its_final_summary_or_says_nothing_was_saved(
+    container, library, capsys, tmp_path, vault_root
+):
+    book = library.add(tmp_path)
+    asked, _ = summary_container(container, library)
+
+    _, err = summarize_ensemble(with_vault(asked, library, vault_root), capsys, book.book_id, vault=True)
+
+    assert err[-1] == "Saved to the vault: one/01 One/01 One - brief summary.md"
+    failure = ModelFailedError("fc-c", "fakecloud", FailureReason.RATE_LIMITED, label="FakeCloud")
+    failing, _ = summary_container(container, library, **{"fc-c": fake_cloud("fc-c", fail=failure)})
+    with pytest.raises(SystemExit) as stopped:
+        summarize_ensemble(with_vault(failing, library, vault_root), capsys, book.book_id, vault=True)
+    assert stopped.value.code == "Nothing was saved to the vault: no model wrote a summary."
+
+
+def test_a_refused_save_ends_with_its_error_after_the_answer_was_printed(
+    container, library, monkeypatch, capsys, tmp_path, vault_root
+):
+    book = library.add(tmp_path)
+    summarizing = with_vault(container, library, vault_root)
+    (vault_root / "one" / "01 One").mkdir(parents=True)
+    for name in ("one.md", "Copy.md"):
+        (vault_root / "one" / name).write_text(f"---\nbook-rag: book\nchecksum: {book.checksum}\n---\n")
+    monkeypatch.setattr(main, "build_container", lambda console_logs=False: summarizing)
+
+    with pytest.raises(SystemExit) as stopped:
+        main.main(["summarize", book.book_id, "1", "--type", "brief", "--vault"])
+
+    assert stopped.value.code == (
+        "error: Two book notes in the vault are the same book: one/Copy.md and one/one.md. Keep one, and save again."
+    )
+    assert "Chapter overview" in capsys.readouterr().out
+
+
+def test_the_help_offers_vault_on_ask_and_summarize():
+    parser = main._build_parser()
+    commands = next(action for action in parser._actions if isinstance(action, argparse._SubParsersAction))
+
+    ask, summarize = (" ".join(commands.choices[name].format_help().split()) for name in ("ask", "summarize"))
+
+    assert "--vault save the final answer to the Obsidian vault (OBSIDIAN_VAULT)" in ask
+    assert "--vault save the final summary to the Obsidian vault (OBSIDIAN_VAULT)" in summarize

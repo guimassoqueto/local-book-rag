@@ -3,11 +3,12 @@
 import argparse
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from app.container import Container, build_container
-from app.errors import AllModelsFailedError, BookRagError
+from app.errors import AllModelsFailedError, BookRagError, NothingToSaveError
 from app.generation.base import AttemptFailed, TextDelta
 from app.generation.choices import ModelChoices
 from app.generation.ensemble import EnsembleChoice, EnsembleOutcome, SingleChoice
@@ -27,6 +28,7 @@ from app.interface.formatting import (
 )
 from app.retrieval.base import RetrievalFilters
 from app.services.reset_service import CONFIRM_RESET_EVERYTHING, CONFIRM_RESET_INDEX
+from app.services.vault_service import SavedNote
 from app.utils.huggingface import local_snapshot
 from app.utils.progress import Progress
 from app.utils.tokenization import create_token_counter
@@ -113,6 +115,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     ask.add_argument("--member", action="append", help=_MEMBER_HELP)
     ask.add_argument("--synthesizer", help="the model that writes the final answer, in place of ENSEMBLE_SYNTHESIZER")
+    ask.add_argument(
+        "--vault", action="store_true", help="save the final answer to the Obsidian vault (OBSIDIAN_VAULT)"
+    )
     ask.set_defaults(handler=_ask)
 
     summarize = commands.add_parser("summarize", help="summarize a chapter")
@@ -129,6 +134,9 @@ def _build_parser() -> argparse.ArgumentParser:
     summarize.add_argument("--member", action="append", help=_MEMBER_HELP)
     summarize.add_argument(
         "--synthesizer", help="the model that writes the final summary, in place of ENSEMBLE_SYNTHESIZER"
+    )
+    summarize.add_argument(
+        "--vault", action="store_true", help="save the final summary to the Obsidian vault (OBSIDIAN_VAULT)"
     )
     summarize.set_defaults(handler=_summarize)
 
@@ -266,12 +274,35 @@ def _choice(container: Container, arguments: argparse.Namespace) -> SingleChoice
     )
 
 
+def _vault_asked(container: Container, arguments: argparse.Namespace) -> bool:
+    """Whether the request saves to the vault, which is checked first: before any notice, and before
+    a model call spent on what couldn't be kept (specs/016-obsidian-vault, FR-027). A namespace
+    without the option, as the commands built before it, saves nothing."""
+    if getattr(arguments, "vault", False):
+        container.vault.require()
+        return True
+    return False
+
+
+def _save_to_vault(save: Callable[[], SavedNote], kind: str, failure: str | None = None) -> None:
+    """Save the final answer or summary, and say where it went on standard error. With nothing to
+    save, the command ends with status 1, after the line that says why there's no final one, if any."""
+    try:
+        saved = save()
+    except NothingToSaveError:
+        if failure:
+            print(failure, file=sys.stderr)
+        sys.exit(f"Nothing was saved to the vault: no model wrote {kind}.")
+    print(saved.message, file=sys.stderr)
+
+
 def _ask(container: Container, arguments: argparse.Namespace) -> None:
     filters = RetrievalFilters(book_ids=tuple(arguments.book), chapter_numbers=tuple(arguments.chapter))
     models = container.models
+    vault = _vault_asked(container, arguments)
     choice = _choice(container, arguments)
     if isinstance(choice, EnsembleChoice):
-        _ask_ensemble(container, arguments, filters, choice)
+        _ask_ensemble(container, arguments, filters, choice, vault)
         return
     model, fallbacks = choice.model, choice.fallbacks
     # Before anything is sent, what goes where (FR-008). A refused name stops here, as an error.
@@ -279,6 +310,7 @@ def _ask(container: Container, arguments: argparse.Namespace) -> None:
         print(notice, file=sys.stderr, flush=True)
     question, language = arguments.question, arguments.language
     printed = False  # by the model being asked
+    answer: Answer | None = None
     try:
         for event in container.questions.stream(question, filters, language, model=model, fallbacks=fallbacks):
             if isinstance(event, TextDelta):
@@ -295,14 +327,21 @@ def _ask(container: Container, arguments: argparse.Namespace) -> None:
                 printed = False
             elif isinstance(event, Answer):
                 _print_sources(event, models)
+                answer = event
     except AllModelsFailedError:
         if printed:  # the last model's text, which no answer follows
             print("\nThe text above is discarded: no model could answer.", file=sys.stderr, flush=True)
         raise
+    if vault and answer is not None:
+        _save_to_vault(lambda: container.vault.save_answer(answer, filters, language), "an answer")
 
 
 def _ask_ensemble(
-    container: Container, arguments: argparse.Namespace, filters: RetrievalFilters, choice: EnsembleChoice
+    container: Container,
+    arguments: argparse.Namespace,
+    filters: RetrievalFilters,
+    choice: EnsembleChoice,
+    vault: bool = False,
 ) -> None:
     """Ask the ensemble: each member's end and who writes the final answer on standard error, the
     final answer streamed on standard output, then each member's answer whole (specs/013-llm-ensemble,
@@ -338,10 +377,15 @@ def _ask_ensemble(
         print("\nThe text above is discarded: no final answer was written.", file=sys.stderr, flush=True)
     for member in answer.members:
         _print_member(member, answer.letter_of(member.index), models)
+    ending = None
     if failure := answer.synthesizer_failure:
         # With the tokens its reply spent when it came back without text, as a summary's synthesizer's line.
         line = answer_attempt_line(failure, models, separators=False).removesuffix(".")
-        sys.exit(f"{line}; no final answer was written.")
+        ending = f"{line}; no final answer was written."
+    if vault:
+        _save_to_vault(lambda: container.vault.save_answer(answer, filters, arguments.language), "an answer", ending)
+    if ending:
+        sys.exit(ending)
 
 
 def _print_ensemble_sources(answer: EnsembleAnswer, models: ModelChoices) -> None:
@@ -421,9 +465,10 @@ def _print_sources(answer: Answer, models: ModelChoices) -> None:
 def _summarize(container: Container, arguments: argparse.Namespace) -> None:
     summaries = container.summaries
     models = container.models
+    vault = _vault_asked(container, arguments)
     choice = _choice(container, arguments)
     if isinstance(choice, EnsembleChoice):
-        _summarize_ensemble(container, arguments, choice)
+        _summarize_ensemble(container, arguments, choice, vault)
         return
     # Before anything is sent, what goes where (FR-008). A refused name stops here, as an error.
     fallbacks = choice.fallbacks
@@ -445,9 +490,13 @@ def _summarize(container: Container, arguments: argparse.Namespace) -> None:
     print(_summary_line(summary, models), file=sys.stderr)
     if saved:
         print(f"Saved to {saved}", file=sys.stderr)
+    if vault:  # after --save, which holds the library while the summary is made
+        _save_to_vault(lambda: container.vault.save_summary(summary), "a summary")
 
 
-def _summarize_ensemble(container: Container, arguments: argparse.Namespace, choice: EnsembleChoice) -> None:
+def _summarize_ensemble(
+    container: Container, arguments: argparse.Namespace, choice: EnsembleChoice, vault: bool = False
+) -> None:
     """Summarize with the ensemble: the progress, each line prefixed with its model, and the report on
     standard error; the final summary, then each member's, on standard output (specs/013-llm-ensemble,
     contracts/interface.md)."""
@@ -487,9 +536,14 @@ def _summarize_ensemble(container: Container, arguments: argparse.Namespace, cho
         line = summary_attempt_line(failure, models, separators=False).removesuffix(".")
         # Whether the chapter's text went with what the synthesizer was sent (FR-009, FR-021).
         message = " ".join(part for part in (f"{line}; no final summary was written.", sent_to(summary)) if part)
-        sys.exit(f"{message} Nothing was saved." if arguments.save else message)
+        message = f"{message} Nothing was saved." if arguments.save else message
+        if vault:
+            _save_to_vault(lambda: container.vault.save_summary(summary), "a summary", message)
+        sys.exit(message)
     if saved:
         print(f"Saved to {saved}", file=sys.stderr)
+    if vault:
+        _save_to_vault(lambda: container.vault.save_summary(summary), "a summary")
 
 
 def _ensemble_summary_line(summary: EnsembleSummary, models: ModelChoices) -> str:
