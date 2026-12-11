@@ -93,9 +93,12 @@ setting it adds is validated at startup like the rest.
   mounted into the app container only when it is set. It holds the answers and summaries the owner
   saved, and nothing else. Only the vault export writes into it, and only when the owner saves.
   Nothing in the library reads it or depends on it, and removing a book, `reset-index`,
-  `reset-everything` and `reindex-all` leave it as it is. The app deletes nothing in it: the one
-  file it overwrites is a summary note, when the owner saves a newer summary of the same book,
-  chapter and summary type. A note is written whole or not at all, so a crash leaves the old note
+  `reset-everything` and `reindex-all` leave it as it is. The app deletes nothing in it, and changes
+  a file there in two ways only. A summary note is overwritten when the owner saves a newer summary
+  of the same book and chapter, whatever its type. A questions file, which holds the questions the
+  owner saved about a book, or, at the vault's top, those citing several books or none, takes each
+  new answer at its end: everything it held stays as it was, the owner's edits included. Every
+  note, a questions file included, is written whole or not at all, so a crash leaves the old note
   or the new one, never part of one. Unset, nothing is mounted, and the app works as if the vault
   didn't exist.
 - Benchmarks run in `benchmarks/workspace`, on their own files and `bench_*` collections, and
@@ -112,21 +115,24 @@ to finish the job. Experiments index, clear and rebuild their workspaces at will
 only because nothing they do can reach the library. The vault is a second departure, which
 `docs/decisions.md` records too. A downloaded answer or summary is one loose file at a time, and
 one kept only in the container is erased by the next `make up`. The free Obsidian app reads only a
-local folder, where the vault keeps the owner's answers and summaries together, by book and
-chapter, and linked to each other. It holds the owner's notes, not the library's data: pruning the
-containers still leaves none of the library behind, and the notes stay until the owner deletes
-them. So nothing the library does can delete a note. A summary note is overwritten only by a newer
-summary of the same chapter and type, which the owner asked for by saving it, and a note written
-whole or not at all never leaves Obsidian reading half of one.
+local folder, where the vault keeps the owner's summaries and answers together, by book. It holds
+the owner's notes, not the library's data: pruning the containers still leaves none of the library
+behind, and the notes stay until the owner deletes them. So nothing the library does can delete a
+note. The owner reads a chapter through one summary, so a newer summary of the chapter, which the
+owner asked for by saving it, takes the last one's place, whatever its type. The owner reads a
+book's questions as one running record, not as a file per question, so an answer joins the end of
+its questions file, and nothing the file already held is rewritten: what the owner wrote there
+stays. A note written whole or not at all never leaves Obsidian reading half of one.
 
 **Check.** Every change the plan makes to the books, the catalog or the index runs inside a
 journaled operation, and the plan says what a crash at each step leaves behind and how recovery
 finishes or undoes it. Books stay identified by their checksum. Anything it deletes is confirmed
 in the service. It mounts no volume and no host folder other than the vault, and the vault only
 when `OBSIDIAN_VAULT` is set. Nothing but the vault export writes into the vault, nothing in the
-library reads it, no operation deletes a file in it, and the only file overwritten in it is a
-summary note replaced by a newer summary of the same book, chapter and type. A note is written
-whole or not at all, and without `OBSIDIAN_VAULT` the app works as if the vault didn't exist. No
+library reads it, and no operation deletes a file in it. A file there changes only when a summary
+note is replaced by a newer summary of the same book and chapter, or when an answer is added at
+the end of a questions file, leaving everything it held as it was. A note is written whole or not
+at all, and without `OBSIDIAN_VAULT` the app works as if the vault didn't exist. No
 step, script or document of it removes or recreates a container without saying what that deletes,
 and benchmark code reaches nothing outside `benchmarks/workspace` and the `bench_*` collections.
 
@@ -336,4 +342,4 @@ first finds out from `docs/decisions.md` why it is that way.
   rewords without changing what is required. The ratification date stays, and the amendment date
   is the date of the latest version.
 
-**Version**: 3.3.0 | **Ratified**: 2026-11-08 | **Last Amended**: 2026-12-11
+**Version**: 3.4.0 | **Ratified**: 2026-11-08 | **Last Amended**: 2026-12-11
