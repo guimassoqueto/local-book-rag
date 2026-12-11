@@ -128,6 +128,13 @@ class PanelChoices:
     def enabled(self) -> bool:
         return self._models is not None and self._settings.enabled
 
+    @property
+    def opens_tabs(self) -> bool:
+        """Whether the Chat and Summarization tabs open on the ensemble, with its default panel and
+        synthesizer: the owner's ENSEMBLE_DEFAULT, beside the flag (specs/015-ensemble-default
+        FR-012). The tabs show it and decide nothing; the commands and the tabs' API never read it."""
+        return self.enabled and self._settings.default
+
     def defaults(self) -> tuple[tuple[str, ...], str | None] | None:
         """The default panel and synthesizer, for the tabs and the commands to show; None when off."""
         if not self.enabled:

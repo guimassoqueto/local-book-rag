@@ -1524,10 +1524,11 @@ def fake_rate_limit(name):
     return ModelFailedError(name, "fakecloud", FailureReason.RATE_LIMITED, label="FakeCloud")
 
 
-def ensemble_interface(library, scripted=None, local=None):
+def ensemble_interface(library, scripted=None, local=None, default=False):
     """The whole interface with the ensemble on: the local model, and FakeCloud offering fc-a and
-    fc-b, the default panel, and fc-c, the default synthesizer, each scripted unless given. Returns it
-    with the models, by name."""
+    fc-b, the default panel, and fc-c, the default synthesizer, each scripted unless given. With
+    `default`, the tabs open on the ensemble (ENSEMBLE_DEFAULT). Returns it with the models, by
+    name."""
     llms = {
         "fc-a": fake_cloud("fc-a", [RESTS]),
         "fc-b": fake_cloud("fc-b", [JUMPS]),
@@ -1537,7 +1538,7 @@ def ensemble_interface(library, scripted=None, local=None):
     local = local or FakeLLM(["An answer about the dog [1]."])
     provider = FakeCloud(models=llms)
     models = ModelChoices(local, CloudSetup(((provider, tuple(llms)),), (), {"fakecloud": "FakeCloud"}))
-    panels = create_panel_choices(models, EnsembleSettings(True, ("fc-a", "fc-b"), "fc-c"))
+    panels = create_panel_choices(models, EnsembleSettings(True, ("fc-a", "fc-b"), "fc-c", default=default))
     questions = QuestionAnsweringService(library.settings, library.retrieval, models)
     summarizer = ChapterSummarizer(
         library.settings, models, library.catalog, library.processed, library.summary_documents, library.retrieval
@@ -1692,6 +1693,94 @@ def test_a_change_updates_the_notice_and_a_refused_choice_is_refused_when_asked(
     with pytest.raises(gr.Error, match="A panel needs two or more models"):
         ask_ensemble(interface, members=["fc-a"])
     assert all(llm.calls == [] for llm in llms.values())
+
+
+# The tabs opening on the ensemble (specs/015-ensemble-default, contracts/interface.md)
+
+OPENS_ON_THE_ENSEMBLE = "The ensemble unless you pick another for this tab."
+OPENS_ON_THE_LOCAL_MODEL = "The local model unless you pick another for this tab."
+
+
+def openings(interface):
+    """The page-load events that open a tab on the ensemble, in the tabs' order: Chat, then
+    Summarization."""
+    return [fn for fn in interface.fns.values() if handler_name(fn) == "on_page_load"]
+
+
+def model_picks(interface):
+    """Each tab's event for a pick of the Model, in the tabs' order."""
+    return [fn for fn in interface.fns.values() if handler_name(fn) == "on_model_pick"]
+
+
+def test_with_the_default_on_the_chat_tab_opens_on_the_ensemble_with_its_notice_in_one_update(library):
+    interface, _ = ensemble_interface(library, default=True)
+    chat, *_ = openings(interface)
+    [pick, _] = model_picks(interface)
+    [model, _] = model_dropdowns(interface)
+    [synthesizer, _] = labelled(interface, gr.Dropdown, "Synthesizer")
+
+    opened_model, fallbacks, notice, panel, shown_synthesizer = chat.fn()
+    picked_notice = pick.fn("<ensemble>", ["fc-a", "fc-b"], "fc-c")[1]
+
+    assert (interface._id, "load") in chat.targets and chat.api_visibility == "private"
+    # It reads nothing from the page, so that every load starts over, whatever was picked before.
+    assert chat.inputs == []
+    assert [block._id for block in chat.outputs] == [model._id, *(block._id for block in pick.outputs)]
+    assert opened_model.value == "<ensemble>"
+    assert (fallbacks.choices, fallbacks.value, fallbacks.visible) == ([], [], False)
+    assert panel.visible and shown_synthesizer.visible
+    assert notice.visible and notice.value == picked_notice.value
+    assert notice.value.startswith("The question and the passages found go to FakeCloud: fc-a and fc-b")
+    assert synthesizer.value == "fc-c"
+    assert synthesizer.choices == [("fake-llm · local", "fake-llm"), ("fc-c · FakeCloud", "fc-c")]
+
+
+def test_with_the_default_on_the_model_is_still_built_on_the_local_model_and_says_what_the_tab_opens_on(library):
+    """The API's default for the Model is its value at build (research.md R3): it stays local."""
+    interface, _ = ensemble_interface(library, default=True)
+
+    assert [dropdown.value for dropdown in model_dropdowns(interface)] == ["fake-llm", "fake-llm"]
+    assert [dropdown.info for dropdown in model_dropdowns(interface)] == [OPENS_ON_THE_ENSEMBLE] * 2
+
+
+def test_a_question_asked_from_the_opened_tab_goes_to_the_panel_and_the_synthesizer(library, tmp_path):
+    library.add(tmp_path)
+    interface, llms = ensemble_interface(library, default=True)
+    chat, *_ = openings(interface)
+    opened_model, _, _, _, _ = chat.fn()
+    [panel, _] = labelled(interface, gr.Dropdown, "Panel")
+    [synthesizer, _] = labelled(interface, gr.Dropdown, "Synthesizer")
+
+    ask_ensemble(interface, members=panel.value, synthesizer=synthesizer.value)
+
+    assert opened_model.value == "<ensemble>"
+    assert all(llms[name].calls for name in ("fc-a", "fc-b", "fc-c"))
+    assert llms["local"].calls == []
+
+
+def test_with_the_default_off_no_tab_opens_on_the_ensemble(library, cloud_interface):
+    interface, _ = ensemble_interface(library)
+
+    assert openings(interface) == [] and openings(cloud_interface) == []
+    assert [dropdown.info for dropdown in model_dropdowns(interface)] == [OPENS_ON_THE_LOCAL_MODEL] * 2
+    assert [dropdown.info for dropdown in model_dropdowns(cloud_interface)] == [OPENS_ON_THE_LOCAL_MODEL] * 2
+
+
+def endpoint_defaults(interface, name):
+    """Each input's default as the API publishes it: what a call that leaves the input out gets."""
+    parameters = interface.get_api_info()["named_endpoints"][f"/{name}"]["parameters"]
+    return {parameter["label"]: parameter["parameter_default"] for parameter in parameters}
+
+
+def test_with_the_default_on_a_call_that_names_no_model_still_goes_to_the_local_model(library):
+    """specs/015-ensemble-default FR-010: only the page opens on the ensemble."""
+    interface, _ = ensemble_interface(library, default=True)
+    ask, summarize = endpoint_defaults(interface, "ask"), endpoint_defaults(interface, "summarize")
+
+    assert ask["Model"] == summarize["Model"] == "fake-llm"
+    assert (ask["Panel"], ask["Synthesizer"]) == (["fc-a", "fc-b"], "fc-c")
+    assert summarize["Summary type"] == "comprehensive"
+    assert not [name for name in interface.get_api_info()["named_endpoints"] if "page_load" in name]
 
 
 def test_each_member_writes_into_its_own_box_then_ends_with_its_sources_and_numbers(library, tmp_path):
@@ -2220,6 +2309,50 @@ def test_the_summarization_tab_offers_the_ensemble_with_a_notice_about_the_chapt
     assert shown_panel.visible
     assert labelled(interface, gr.Dropdown, "Panel")[1].info == "Two or more models, each summarizing on its own."
     assert labelled(interface, gr.Dropdown, "Synthesizer")[1].info == "Writes the final summary from the panel's."
+
+
+def test_with_the_default_on_the_summarization_tab_opens_on_the_ensemble_with_the_chapters_notice(library):
+    """specs/015-ensemble-default, User Story 2."""
+    interface, _ = ensemble_interface(library, summary_models(), default=True)
+    [chat, summarization] = openings(interface)
+    [chat_pick, pick] = model_picks(interface)
+    [_, model] = model_dropdowns(interface)
+
+    opened_model, fallbacks, notice, panel, synthesizer = summarization.fn()
+    picked_notice = pick.fn("<ensemble>", ["fc-a", "fc-b"], "fc-c")[1]
+    chat_pick.fn("fake-llm", ["fc-a", "fc-b"], "fc-c")  # each tab keeps its own choice
+
+    assert (interface._id, "load") in summarization.targets and summarization.api_visibility == "private"
+    assert summarization.inputs == []
+    assert [block._id for block in summarization.outputs] == [model._id, *(block._id for block in pick.outputs)]
+    assert opened_model.value == "<ensemble>" and not fallbacks.visible
+    assert panel.visible and synthesizer.visible
+    assert notice.value == picked_notice.value
+    assert notice.value.startswith("The chapter's text goes to FakeCloud: fc-a and fc-b")
+    assert summarization.fn()[0].value == "<ensemble>"
+    assert chat.fn()[2].value.startswith("The question and the passages found go to")
+
+
+def summary_type(interface):
+    [radio] = labelled(interface, gr.Radio, "Summary type")
+    return radio
+
+
+@pytest.mark.parametrize("default", [False, True])
+def test_the_summary_type_opens_on_comprehensive_whatever_the_ensembles_settings(library, interface, default):
+    """specs/015-ensemble-default FR-008: the tab's opening value; `summarize` keeps standard."""
+    opened, _ = ensemble_interface(library, default=default)
+
+    assert summary_type(interface).value == "comprehensive"
+    assert summary_type(opened).value == "comprehensive"
+
+
+def test_without_a_comprehensive_type_the_summary_type_opens_with_none_picked(library, monkeypatch):
+    monkeypatch.setattr(ChapterSummarizer, "summary_types", lambda self: ["brief", "standard"])
+
+    interface, _ = ensemble_interface(library)
+
+    assert summary_type(interface).value is None
 
 
 def test_a_synthesized_summary_is_reported_and_offered_with_the_panels_summaries(library, tmp_path):

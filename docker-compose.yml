@@ -102,11 +102,13 @@ services:
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODELS: ${GEMINI_MODELS:-}
       # The ensemble: offered beside the single models when ENSEMBLE_ENABLED is true, its default
-      # panel and synthesizer naming models offered above. Changing any of the three recreates this
-      # container too, which empties the library.
+      # panel and synthesizer naming models offered above; ENSEMBLE_DEFAULT opens the Chat and
+      # Summarization tabs on it. Changing any of the four recreates this container too, which
+      # empties the library.
       ENSEMBLE_ENABLED: ${ENSEMBLE_ENABLED:-false}
       ENSEMBLE_MEMBERS: ${ENSEMBLE_MEMBERS:-}
       ENSEMBLE_SYNTHESIZER: ${ENSEMBLE_SYNTHESIZER:-}
+      ENSEMBLE_DEFAULT: ${ENSEMBLE_DEFAULT:-false}
 
     # The reranker runs inside this container, on the GPU when configured to.
     deploy:

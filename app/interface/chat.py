@@ -34,7 +34,7 @@ from app.interface.formatting import (
     sources_markdown,
     timing_markdown,
 )
-from app.interface.model_choice import ENSEMBLE_CHOICE, build_model_choice, tab_panel
+from app.interface.model_choice import ENSEMBLE_CHOICE, ModelChoice, build_model_choice, tab_panel
 from app.retrieval.base import RetrievalFilters
 from app.retrieval.pipeline import RetrievalResult
 
@@ -50,11 +50,14 @@ class ChatTab:
         last_answer: the latest answer, in full, for the diagnostics: an Answer, or an
             EnsembleAnswer.
         answered: the event that ends with a new answer.
+        choice: the tab's model choice, whose opening the page wires to every load
+            (specs/015-ensemble-default).
     """
 
     books: gr.Dropdown
     last_answer: gr.State
     answered: Any
+    choice: ModelChoice
 
 
 def build_chat_tab(container: Container) -> ChatTab:
@@ -157,7 +160,7 @@ def build_chat_tab(container: Container) -> ChatTab:
         )
     else:
         answered = ask.click(on_ask, inputs=inputs, outputs=outputs, api_name="ask")
-    return ChatTab(books, last_answer, answered)
+    return ChatTab(books, last_answer, answered, choice)
 
 
 def _single(

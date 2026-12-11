@@ -1,4 +1,8 @@
-"""The Summarization tab: comprehensive summaries of whole chapters."""
+"""The Summarization tab: comprehensive summaries of whole chapters.
+
+The tab opens on the comprehensive type, the owner's choice, while the `summarize` command keeps
+standard (specs/015-ensemble-default, research.md R4).
+"""
 
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -18,14 +22,25 @@ from app.interface.formatting import (
     member_summary_title,
     summary_report,
 )
-from app.interface.model_choice import ENSEMBLE_CHOICE, build_model_choice, tab_panel
+from app.interface.model_choice import ENSEMBLE_CHOICE, ModelChoice, build_model_choice, tab_panel
 
 SAME_AS_BOOK = "Same as the book"
+# The type the tab opens on when the configuration offers it; none is picked when it doesn't.
+OPENING_TYPE = "comprehensive"
 
 
 @dataclass(frozen=True)
 class SummarizationTab:
+    """What the rest of the interface needs from this tab.
+
+    Attributes:
+        book: the book picked, which the page keeps in step with the library.
+        choice: the tab's model choice, whose opening the page wires to every load
+            (specs/015-ensemble-default).
+    """
+
     book: gr.Dropdown
+    choice: ModelChoice
 
 
 def build_summarization_tab(container: Container) -> SummarizationTab:
@@ -37,8 +52,8 @@ def build_summarization_tab(container: Container) -> SummarizationTab:
             book = gr.Dropdown(label="Book", choices=[])
             chapter = gr.Dropdown(label="Chapter", choices=[])
         with gr.Row():
-            default = "standard" if "standard" in types else None
-            summary_type = gr.Radio(label="Summary type", choices=types, value=default)
+            opening_type = OPENING_TYPE if OPENING_TYPE in types else None
+            summary_type = gr.Radio(label="Summary type", choices=types, value=opening_type)
             language = gr.Dropdown(label="Write in", choices=languages, value=SAME_AS_BOOK)
         choice = build_model_choice(container.models, "chapter", container.panels)
         generate = gr.Button("Generate the summary", variant="primary")
@@ -149,7 +164,7 @@ def build_summarization_tab(container: Container) -> SummarizationTab:
             outputs=[*outputs, *(component for view in views for component in view.components)],
             api_name="summarize",
         )
-    return SummarizationTab(book)
+    return SummarizationTab(book, choice)
 
 
 def _final_view(container: Container, summary: EnsembleSummary) -> tuple[str, str, str, gr.Button]:
