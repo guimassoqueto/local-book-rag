@@ -345,8 +345,8 @@ def read_provider_credentials(name: str, environ: Mapping[str, str]) -> Provider
 
 @dataclass(frozen=True)
 class EnsembleSettings:
-    """The ensemble's three settings, read from the environment apart from everything else, as a
-    provider's are (specs/013-llm-ensemble, research.md R1).
+    """The ensemble's four settings, read from the environment apart from everything else, as a
+    provider's are (specs/013-llm-ensemble, research.md R1; specs/015-ensemble-default, R1).
 
     Neither Settings nor EnvironmentSettings holds them, so a benchmark's result and its
     configuration's hash stay as they are.
@@ -357,30 +357,55 @@ class EnsembleSettings:
             check to refuse it.
         synthesizer: the default synthesizer, None when unset or empty. Several names are kept,
             joined by commas, for the startup check to refuse them with the models offered.
+        default: whether the Chat and Summarization tabs open on the ensemble, the owner's choice
+            made once (constitution, Principle I). The commands and the tabs' API stay local.
     """
 
     enabled: bool = False
     members: tuple[str, ...] = ()
     synthesizer: str | None = None
+    default: bool = False
 
 
 def read_ensemble_settings(environ: Mapping[str, str]) -> EnsembleSettings:
-    """Read `ENSEMBLE_ENABLED`, then, only when it is true, `ENSEMBLE_MEMBERS` and `ENSEMBLE_SYNTHESIZER`.
+    """Read `ENSEMBLE_ENABLED` and `ENSEMBLE_DEFAULT`, then, only when the flag is true,
+    `ENSEMBLE_MEMBERS` and `ENSEMBLE_SYNTHESIZER`.
 
-    The flag is `true` or `false`, in any case, and unset or empty is `false`. The members are a
-    comma-separated list: each name is stripped and empty entries are dropped, and the synthesizer's
-    setting is read the same way. Whether the names are offered, and whether the synthesizer's names
-    one model, is checked against the models, by `create_panel_choices()`.
+    Both switches are `true` or `false`, in any case, and unset or empty is `false`; the flag is
+    read first, so that a bad flag is the first fault named. `ENSEMBLE_DEFAULT` is the one setting
+    read with the flag off, so that it can be refused then. The members are a comma-separated list:
+    each name is stripped and empty entries are dropped, and the synthesizer's setting is read the
+    same way. Whether the names are offered, and whether the synthesizer's names one model, is
+    checked against the models, by `create_panel_choices()`.
 
     Raises:
-        ConfigurationError: the flag is something else.
+        ConfigurationError: a switch is something else, or `ENSEMBLE_DEFAULT` is true without the
+            flag.
     """
-    flag = (environ.get("ENSEMBLE_ENABLED") or "").strip()
-    if flag.casefold() in ("", "false"):
+    enabled = _switch(environ, "ENSEMBLE_ENABLED")
+    default = _switch(environ, "ENSEMBLE_DEFAULT")
+    if default and not enabled:
+        raise ConfigurationError(
+            "ENSEMBLE_DEFAULT is true, but ENSEMBLE_ENABLED isn't: the tabs can open on the ensemble only when it "
+            "is offered. Set ENSEMBLE_ENABLED to true, or ENSEMBLE_DEFAULT to false."
+        )
+    if not enabled:
         return EnsembleSettings()
-    if flag.casefold() != "true":
-        raise ConfigurationError(f"ENSEMBLE_ENABLED is '{flag}': it takes true or false.")
     members = (entry.strip() for entry in (environ.get("ENSEMBLE_MEMBERS") or "").split(","))
     synthesizers = (entry.strip() for entry in (environ.get("ENSEMBLE_SYNTHESIZER") or "").split(","))
     synthesizer = ",".join(name for name in synthesizers if name)
-    return EnsembleSettings(True, tuple(member for member in members if member), synthesizer or None)
+    return EnsembleSettings(True, tuple(member for member in members if member), synthesizer or None, default)
+
+
+def _switch(environ: Mapping[str, str], name: str) -> bool:
+    """A setting that is `true` or `false`, in any case, unset or empty reading as `false`.
+
+    Raises:
+        ConfigurationError: it is something else.
+    """
+    value = (environ.get(name) or "").strip()
+    if value.casefold() in ("", "false"):
+        return False
+    if value.casefold() != "true":
+        raise ConfigurationError(f"{name} is '{value}': it takes true or false.")
+    return True

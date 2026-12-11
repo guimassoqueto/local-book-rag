@@ -133,11 +133,13 @@ class HealthService:
         return CheckResult("llm inference", bool(answer), f"answered {answer!r}, {placement}")
 
     def _ensemble(self) -> CheckResult:
-        """The default panel and synthesizer, which startup checked. Contacts nothing."""
+        """The default panel and synthesizer, which startup checked, and whether the tabs open on
+        them (specs/015-ensemble-default FR-013). Contacts nothing."""
         options = self._panels.describe(None, None)
         members = ", ".join(f"{option.name} ({option.provider_label})" for option in options.members)
         synthesizer = f"{options.synthesizer.name} ({options.synthesizer.provider_label})"
-        return CheckResult("ensemble", True, f"members {members}; synthesizer {synthesizer}")
+        opening = "; the Chat and Summarization tabs open on it" if self._panels.opens_tabs else ""
+        return CheckResult("ensemble", True, f"members {members}; synthesizer {synthesizer}{opening}")
 
 
 def _describe(info: ModelInfo) -> str:

@@ -429,7 +429,9 @@ docker compose exec app book-rag summarize book_001 4 --ensemble --save
 ```
 
 The types (`brief`, `standard`, `comprehensive`, `analytical`) and their lengths are in
-`config/generation.yaml`. A saved summary goes to `data/summaries/<book_id>/`, with a JSON
+`config/generation.yaml`. The Summarization tab opens on `comprehensive`, and so does a call to its
+HTTP API that names no type; `summarize` writes `standard` unless `--type` says otherwise. A saved
+summary goes to `data/summaries/<book_id>/`, with a JSON
 file saying how it was made. Saving one changes the library, so `--save` holds the library from
 before the model starts until both files are in: meanwhile no book can be added, replaced or
 removed, and with another change already running, the command is refused before any model is
@@ -524,9 +526,11 @@ be one that every allowed model takes: the Gemini 4 models take `low`, `medium` 
 none takes `minimal`, which passes startup, since Google's description of a model doesn't list its
 levels, and fails every request; the integration tests catch it.
 
-**What goes where.** The local model stays the default, on every page load and in every command.
-A cloud model answers only a request that picks it: the Model dropdown in the Chat or the
-Summarization tab, each tab keeping its own choice, or `--model` in `ask` and `summarize`. Before
+**What goes where.** The local model stays the default, on every page load and in every command,
+unless `ENSEMBLE_DEFAULT` opens the Chat and Summarization tabs on the ensemble (see Ensembles).
+A cloud model answers only a request that picks it, or that a tab opened on the ensemble sends: the
+Model dropdown in the Chat or the Summarization tab, each tab keeping its own choice, or `--model`
+in `ask` and `summarize`. Before
 anything is sent, a notice says what goes to which provider: for a question, the question and the
 passages found, which are the Research tab's final context; for a summary, the chapter's text, in
 one step or several. Nothing else from the library is sent, and the app contacts a provider at no
@@ -649,24 +653,36 @@ on its own, and a synthesizer, a model outside the panel, writes the final answe
 question, the same passages and the panel's answers. For a chapter, each member writes its whole
 summary, as a single model would, and the synthesizer writes the final one from theirs, with the
 chapter's text when it fits beside them. It is one round: no member sees another's answer, and
-nothing is scored or ranked. Three settings in `.env` offer it:
+nothing is scored or ranked. Three settings in `.env` offer it, and a fourth opens the tabs on it:
 
 ```dotenv
 ENSEMBLE_ENABLED=true
 ENSEMBLE_MEMBERS=claude-opus-5-5,gpt-6.2-sol
 ENSEMBLE_SYNTHESIZER=gemini-4-neon
+ENSEMBLE_DEFAULT=false
 ```
 
 **The settings.** The flag only offers the ensemble: the Model choice of the Chat and Summarization
 tabs ends with "Ensemble", and `ask` and `summarize` take `--ensemble`. Each request still picks
-it, and the local model stays the default. `ENSEMBLE_MEMBERS` is the default panel, two or more of
-the models offered, comma-separated, and `ENSEMBLE_SYNTHESIZER` the default synthesizer, one model
-offered outside the panel: the local model, or a model allowed in a provider's `*_MODELS`. With the
-flag `false`, empty or unset, nothing changes, `doctor` included. **Setting or changing any of them
-takes `make up`, which empties the library** (see Running). A fault in them, such as a name that
-isn't offered, a panel of one, or the synthesizer in the panel, stops the app at startup, naming the
-setting and the models offered: fixing it takes another `make up`, which empties the library again.
-`doctor` shows the defaults in a row of their own, `ensemble`.
+it, and the local model stays the default, unless `ENSEMBLE_DEFAULT` is `true` (below).
+`ENSEMBLE_MEMBERS` is the default panel, two or more of the models offered, comma-separated, and
+`ENSEMBLE_SYNTHESIZER` the default synthesizer, one model offered outside the panel: the local
+model, or a model allowed in a provider's `*_MODELS`. With the flag `false`, empty or unset, nothing
+changes, `doctor` included. **Setting or changing any of them takes `make up`, which empties the
+library** (see Running). A fault in them, such as a name that isn't offered, a panel of one, or the
+synthesizer in the panel, stops the app at startup, naming the setting and the models offered:
+fixing it takes another `make up`, which empties the library again. `doctor` shows the defaults in a
+row of their own, `ensemble`.
+
+**Tabs that open on the ensemble.** With `ENSEMBLE_DEFAULT=true` beside the flag, the Chat and
+Summarization tabs open on Ensemble on every page load, "Panel" and "Synthesizer" showing the
+defaults, and the notice showing what goes to which provider before anything is sent. You can still
+pick another model before asking, and the next page load opens on the ensemble again. Only the page
+does: `ask` and `summarize` keep the local model unless they name another, and so does a call to the
+tabs' HTTP API that names no model, since neither shows a notice. `ENSEMBLE_DEFAULT` takes `true` or
+`false`, `false` when empty or unset; any other value, or `true` without `ENSEMBLE_ENABLED=true`,
+stops the app at startup. `doctor`'s `ensemble` row then ends with "the Chat and Summarization tabs
+open on it".
 
 **Another panel for a request.** In a tab, with Ensemble picked, "Panel" and "Synthesizer" start at
 the defaults; a change applies to that tab's requests until the page is loaded again, and the notice
@@ -927,9 +943,9 @@ service names. So do a cloud provider's key and allowed models, `ANTHROPIC_API_K
 `ANTHROPIC_MODELS` for Claude, `OPENAI_API_KEY` and `OPENAI_MODELS` for OpenAI, `GEMINI_API_KEY`
 and `GEMINI_MODELS` for Google, read apart from the rest, so that nothing that records the
 configuration, such as a benchmark's result, holds a key. A cloud model takes `config/generation.yaml`'s token limits but not its temperature; the rest
-of its settings are its provider's profile. The ensemble's three settings, `ENSEMBLE_ENABLED`,
-`ENSEMBLE_MEMBERS` and `ENSEMBLE_SYNTHESIZER`, are read apart from the rest too, and checked against
-the models offered at startup (see Ensembles).
+of its settings are its provider's profile. The ensemble's four settings, `ENSEMBLE_ENABLED`,
+`ENSEMBLE_MEMBERS`, `ENSEMBLE_SYNTHESIZER` and `ENSEMBLE_DEFAULT`, are read apart from the rest too,
+and checked at startup, the panel against the models offered (see Ensembles).
 
 ## Layout
 

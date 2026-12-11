@@ -924,10 +924,11 @@ def fake_cloud(name, replies=(), **options):
     )
 
 
-def ensemble_container(container, library, scripted=None, enabled=True, local=None):
+def ensemble_container(container, library, scripted=None, enabled=True, local=None, default=False):
     """The container with FakeCloud offering fc-a and fc-b, the default panel, and fc-c, the default
     synthesizer, each scripted unless given, the local model too, and the order drawn from a seeded
-    generator. Returns it with the models, by name."""
+    generator. With `default`, the tabs open on the ensemble (ENSEMBLE_DEFAULT). Returns it with the
+    models, by name."""
     llms = {
         "fc-a": fake_cloud("fc-a", [ALPHA]),
         "fc-b": fake_cloud("fc-b", [BETA]),
@@ -938,7 +939,7 @@ def ensemble_container(container, library, scripted=None, enabled=True, local=No
     models = ModelChoices(
         local or FakeLLM([LOCAL_ANSWER]), CloudSetup(((provider, tuple(llms)),), (), {"fakecloud": "FakeCloud"})
     )
-    defaults = EnsembleSettings(True, ("fc-a", "fc-b"), "fc-c") if enabled else EnsembleSettings()
+    defaults = EnsembleSettings(True, ("fc-a", "fc-b"), "fc-c", default=default) if enabled else EnsembleSettings()
     panels = create_panel_choices(models, defaults)
     questions = QuestionAnsweringService(library.settings, library.retrieval, models)
     answering = EnsembleAnswering(library.settings, questions, panels, lambda: Random(0))
@@ -961,6 +962,36 @@ def ensemble_container(container, library, scripted=None, enabled=True, local=No
 
 def ask_ensemble(container, capsys, **options):
     return run(main._ask, container, capsys, **(ASKED | {"ensemble": True} | options))
+
+
+# The tabs opening on the ensemble leave the commands as they were (specs/015-ensemble-default FR-009)
+
+
+def test_with_the_tabs_opening_on_the_ensemble_ask_and_summarize_still_go_to_the_local_model(
+    container, library, capsys, tmp_path
+):
+    book = library.add(tmp_path)
+    opened, llms = ensemble_container(container, library, default=True)
+    arguments = {"chapter": 1, "type": "brief", "language": None, "save": False, "model": None, "fallback": []}
+
+    asked, asked_err = run(main._ask, opened, capsys, **ASKED)
+    summarized, _ = run(main._summarize, opened, capsys, book=book.book_id, **arguments)
+
+    assert opened.panels.opens_tabs
+    assert asked.splitlines()[0].strip() == LOCAL_ANSWER
+    assert asked_err == []
+    assert summarized.strip().startswith(LOCAL_ANSWER)
+    assert all(llm.calls == [] for llm in llms.values())
+
+
+def test_the_commands_name_no_model_and_summarize_writes_a_standard_summary_unless_told():
+    parser = main._build_parser()
+
+    asked = parser.parse_args(["ask", "Where is the dog?"])
+    summarized = parser.parse_args(["summarize", "book_001", "4"])
+
+    assert (asked.model, asked.ensemble) == (None, False)
+    assert (summarized.model, summarized.ensemble, summarized.type) == (None, False, "standard")
 
 
 def test_ask_with_the_ensemble_says_where_the_question_goes_each_members_end_and_who_writes(

@@ -47,6 +47,11 @@ def build_interface(container: Container) -> gr.Blocks:
         selections = [library.book, chat.books, summarization.book]
         outputs = [library.table, library.status, library.book, chat.books, summarization.book]
         interface.load(refresh, inputs=selections, outputs=outputs, api_visibility="private")
+        # A tab that opens on the ensemble does it on every page load, private to the API, whose
+        # defaults stay the components' values at build (specs/015-ensemble-default, research.md R3).
+        for choice in (chat.choice, summarization.choice):
+            if choice.opening is not None:
+                interface.load(choice.opening.handler, outputs=choice.opening.outputs, api_visibility="private")
         for change in library.changes:
             # Gradio's `then` doesn't run after an error, which is when a failed book appears.
             change.success(refresh, inputs=selections, outputs=outputs, api_visibility="private")

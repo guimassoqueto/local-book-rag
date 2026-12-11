@@ -4,10 +4,17 @@ The Chat and Summarization tabs each build their own, so each keeps its own choi
 a cloud model offered, nothing shows, and every request goes to the local model (FR-006). With the
 ensemble on, the Model choice ends with it, and its panel and synthesizer show while it is picked
 (specs/013-llm-ensemble, contracts/interface.md); with it off, none of that is built.
+
+When the service says the tabs open on the ensemble (ENSEMBLE_DEFAULT), each tab's choice comes
+with an opening: an event for every page load that picks the ensemble and shows its notice in one
+update. The Model itself is still built on the local model, since Gradio's API takes a component's
+value at build as the default of an input a call leaves out: the page opens on the ensemble, and a
+call that names no model stays local (specs/015-ensemble-default, research.md R3).
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import gradio as gr
 
@@ -27,6 +34,19 @@ _SYNTHESIZER_INFO = {
     "question": "Writes the final answer from the panel's, checked against the passages.",
     "chapter": "Writes the final summary from the panel's.",
 }
+_MODEL_INFO = {
+    False: "The local model unless you pick another for this tab.",
+    True: "The ensemble unless you pick another for this tab.",
+}
+
+
+@dataclass(frozen=True)
+class Opening:
+    """How a tab opens on the ensemble: a handler for every page load, which reads nothing from the
+    page, and the components it updates (specs/015-ensemble-default, contracts/interface.md)."""
+
+    handler: Callable[[], tuple[Any, ...]]
+    outputs: list[Any]
 
 
 @dataclass(frozen=True)
@@ -34,13 +54,15 @@ class ModelChoice:
     """One tab's components.
 
     Attributes:
-        model: the model picked; the local one on every page load. With the ensemble on, it may be
-            the ensemble, ENSEMBLE_CHOICE.
+        model: the model picked; the local one on every page load, unless the tab opens on the
+            ensemble. With the ensemble on, it may be the ensemble, ENSEMBLE_CHOICE.
         fallbacks: the cloud models to ask, in the order chosen, if it fails; shown while a cloud
             model is picked.
         notice: what goes where, shown while a cloud model or the ensemble is picked.
         members: the ensemble's panel, shown while it is picked; None with the ensemble off.
         synthesizer: the ensemble's synthesizer, likewise.
+        opening: the page-load event that opens the tab on the ensemble, for the page to wire; None
+            unless the service says the tabs open on it.
     """
 
     model: gr.Dropdown
@@ -48,6 +70,7 @@ class ModelChoice:
     notice: gr.Markdown
     members: gr.Dropdown | None = None
     synthesizer: gr.Dropdown | None = None
+    opening: Opening | None = None
 
 
 def build_model_choice(models: ModelChoices, subject: Subject, panels: PanelChoices | None = None) -> ModelChoice:
@@ -55,15 +78,17 @@ def build_model_choice(models: ModelChoices, subject: Subject, panels: PanelChoi
     panel and synthesizer when it is on."""
     offered = models.offered()
     ensemble = panels is not None and panels.enabled
+    opens = panels is not None and panels.opens_tabs
     choices = [(option_label(option), option.name) for option in offered]
     if ensemble:
         choices.append(("Ensemble", ENSEMBLE_CHOICE))
+    # Built on the local model even when the tab opens on the ensemble: the API's default (FR-010).
     model = gr.Dropdown(
         label="Model",
         choices=choices,
         value=offered[0].name,
         visible=models.has_cloud(),
-        info="The local model unless you pick another for this tab.",
+        info=_MODEL_INFO[opens],
     )
     fallbacks = gr.Dropdown(
         label="If it fails, then",
@@ -141,7 +166,23 @@ def build_model_choice(models: ModelChoices, subject: Subject, panels: PanelChoi
         on_members_pick, inputs=[model, *ensemble_inputs], outputs=[synthesizer, notice], api_visibility="private"
     )
     synthesizer.change(on_synthesizer_pick, inputs=[model, *ensemble_inputs], outputs=notice, api_visibility="private")
-    return ModelChoice(model, fallbacks, notice, members, synthesizer)
+    if not opens:
+        return ModelChoice(model, fallbacks, notice, members, synthesizer)
+
+    def on_page_load() -> tuple[gr.Dropdown, gr.Dropdown, gr.Markdown, gr.Dropdown, gr.Dropdown]:
+        # The pick and its notice in one update: no request reaches the ensemble before its notice
+        # shows, and one sent before the page has loaded goes to the local model (FR-004).
+        return (
+            # Its own choices again, so that Gradio finds the value among them.
+            gr.Dropdown(choices=choices, value=ENSEMBLE_CHOICE),
+            gr.Dropdown(choices=[], value=[], multiselect=True, visible=False),
+            _notice(ensemble_notice_text(panels, default_members, default_synthesizer, subject)),
+            gr.Dropdown(visible=True),
+            gr.Dropdown(visible=True),
+        )
+
+    opening = Opening(on_page_load, [model, fallbacks, notice, members, synthesizer])
+    return ModelChoice(model, fallbacks, notice, members, synthesizer, opening)
 
 
 def _wire_sequence(

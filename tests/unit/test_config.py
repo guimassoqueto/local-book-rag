@@ -407,10 +407,12 @@ def test_a_flag_that_is_neither_true_nor_false_stops_the_app(value):
 
 
 def test_with_the_flag_off_the_panel_and_the_synthesizer_are_never_read():
+    """ENSEMBLE_DEFAULT is the one setting read beside the flag when it is off, to refuse it when it
+    is true (specs/015-ensemble-default FR-002)."""
     environ = RecordingEnviron({"ENSEMBLE_ENABLED": "false", "ENSEMBLE_MEMBERS": "a", "ENSEMBLE_SYNTHESIZER": "b,c"})
 
     assert read_ensemble_settings(environ) == EnsembleSettings()
-    assert environ.read == ["ENSEMBLE_ENABLED"]
+    assert environ.read == ["ENSEMBLE_ENABLED", "ENSEMBLE_DEFAULT"]
 
 
 def test_the_members_are_split_stripped_and_kept_in_order_with_their_repeats():
@@ -430,3 +432,57 @@ def test_a_synthesizer_setting_that_names_two_models_is_kept_for_the_startup_che
     read = read_ensemble_settings({"ENSEMBLE_ENABLED": "true", "ENSEMBLE_SYNTHESIZER": " a , ,b "})
 
     assert read.synthesizer == "a,b"
+
+
+# The tabs opening on the ensemble (specs/015-ensemble-default, research.md R1)
+
+PANEL = {"ENSEMBLE_MEMBERS": "a,b", "ENSEMBLE_SYNTHESIZER": "c"}
+NEEDS_THE_FLAG = (
+    "^ENSEMBLE_DEFAULT is true, but ENSEMBLE_ENABLED isn't: the tabs can open on the ensemble only when it is "
+    r"offered\. Set ENSEMBLE_ENABLED to true, or ENSEMBLE_DEFAULT to false\.$"
+)
+
+
+@pytest.mark.parametrize("value", ["true", "TRUE", " true "])
+def test_the_default_turns_on_in_any_case_beside_the_flag(value):
+    environ = {"ENSEMBLE_ENABLED": "true", "ENSEMBLE_DEFAULT": value, **PANEL}
+
+    assert read_ensemble_settings(environ) == EnsembleSettings(True, ("a", "b"), "c", default=True)
+
+
+@pytest.mark.parametrize("flag", ["true", "false"])
+@pytest.mark.parametrize("value", [None, "", "false", " FALSE "])
+def test_the_default_is_off_unless_it_is_true(flag, value):
+    environ = {"ENSEMBLE_ENABLED": flag, **PANEL}
+    if value is not None:
+        environ["ENSEMBLE_DEFAULT"] = value
+
+    assert read_ensemble_settings(environ).default is False
+
+
+@pytest.mark.parametrize("value", ["yes", "1", "on"])
+def test_a_default_that_is_neither_true_nor_false_stops_the_app(value):
+    with pytest.raises(ConfigurationError, match=rf"^ENSEMBLE_DEFAULT is '{value}': it takes true or false\.$"):
+        read_ensemble_settings({"ENSEMBLE_ENABLED": "true", "ENSEMBLE_DEFAULT": value, **PANEL})
+
+
+@pytest.mark.parametrize("flag", [None, "", "false", " FALSE "])
+def test_the_default_without_the_flag_stops_the_app(flag):
+    environ = {"ENSEMBLE_DEFAULT": "true", **PANEL}
+    if flag is not None:
+        environ["ENSEMBLE_ENABLED"] = flag
+
+    with pytest.raises(ConfigurationError, match=NEEDS_THE_FLAG):
+        read_ensemble_settings(environ)
+
+
+def test_a_bad_flag_is_named_before_a_bad_default():
+    with pytest.raises(ConfigurationError, match=r"^ENSEMBLE_ENABLED is 'yes'"):
+        read_ensemble_settings({"ENSEMBLE_ENABLED": "yes", "ENSEMBLE_DEFAULT": "maybe"})
+
+
+def test_with_the_flag_off_the_default_off_leaves_the_panel_unread():
+    environ = RecordingEnviron({"ENSEMBLE_ENABLED": "false", "ENSEMBLE_DEFAULT": "false", **PANEL})
+
+    assert read_ensemble_settings(environ) == EnsembleSettings()
+    assert "ENSEMBLE_MEMBERS" not in environ.read and "ENSEMBLE_SYNTHESIZER" not in environ.read

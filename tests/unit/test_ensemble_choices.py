@@ -118,6 +118,17 @@ def test_with_the_flag_off_nothing_is_checked(settings):
     assert panels.defaults() is None
 
 
+def test_the_tabs_open_on_the_ensemble_only_when_it_is_on_and_the_owner_asked(settings):
+    """specs/015-ensemble-default FR-012: the service decides what the tabs open on."""
+    models = make_models(settings)
+    opening = EnsembleSettings(True, ("fc-a", "oc-a"), "fc-b", default=True)
+
+    assert create_panel_choices(models, opening).opens_tabs
+    assert not create_panel_choices(models, ON).opens_tabs
+    assert not PanelChoices.off().opens_tabs
+    assert requests(models) == 0
+
+
 # Per request (FR-007, FR-008, contracts/services.md)
 
 

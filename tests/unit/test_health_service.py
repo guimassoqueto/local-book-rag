@@ -240,6 +240,22 @@ def test_with_the_ensemble_on_its_row_names_the_panel_and_the_synthesizer_and_co
     assert models.local.calls == []
 
 
+def test_when_the_tabs_open_on_the_ensemble_its_row_says_so(settings):
+    """specs/015-ensemble-default FR-013; without ENSEMBLE_DEFAULT, the row is the one above."""
+    models, provider = cloud_choices(settings)
+    local = settings.llm.model
+    opening = EnsembleSettings(True, ("fc-a", local), "fc-b", default=True)
+
+    [row] = [result for result in ensemble_checks(settings, models, opening) if result.name == "ensemble"]
+
+    assert (row.ok, row.detail) == (
+        True,
+        f"members fc-a (FakeCloud), {local} (local); synthesizer fc-b (FakeCloud); "
+        "the Chat and Summarization tabs open on it",
+    )
+    assert provider.requests == 0
+
+
 def test_the_ensembles_row_comes_after_todays_and_before_the_providers(settings):
     models, _ = cloud_choices(settings)
     ensemble = EnsembleSettings(True, ("fc-a", "fc-b"), settings.llm.model)
