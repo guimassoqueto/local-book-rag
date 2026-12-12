@@ -108,9 +108,15 @@ test-integration:
 	@uv run pytest -m integration
 
 # Returns once every service is healthy, so a command right after it doesn't meet a server still
-# starting, or fails if one isn't: up to the app's start period and health-check retries.
+# starting, or fails if one isn't: up to the app's start period and health-check retries. With
+# OBSIDIAN_VAULT set in .env, it mounts the vault too, through docker-compose.vault.yml
+# (specs/016-obsidian-vault). Nothing of `config --environment` is printed: it holds the API keys.
 up:
-	@docker compose up -d --build --wait
+	@files="-f docker-compose.yml"; \
+	if docker compose config --environment 2>/dev/null | grep -qE '^OBSIDIAN_VAULT=.*[^[:space:]]'; then \
+		files="$$files -f docker-compose.vault.yml"; \
+	fi; \
+	docker compose $$files up -d --build --wait
 
 # Removes the containers, and with them the library, the vectors and the models: none is in a volume.
 down:

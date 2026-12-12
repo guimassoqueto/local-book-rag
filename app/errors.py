@@ -152,3 +152,13 @@ class BenchmarkDatasetError(BookRagError):
 
 class BenchmarkJudgeError(BookRagError):
     """A benchmark's judge can't give a verdict it could be trusted on."""
+
+
+class VaultError(BookRagError):
+    """A save to the Obsidian vault was refused, or the vault isn't set (specs/016-obsidian-vault).
+    Its message is the owner's: what happened, and what to do."""
+
+
+class NothingToSaveError(VaultError):
+    """No model wrote the answer or summary a save was asked for: nothing was retrieved, every member
+    of an ensemble found nothing, or its synthesizer failed."""

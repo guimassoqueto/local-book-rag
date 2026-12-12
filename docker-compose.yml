@@ -109,6 +109,10 @@ services:
       ENSEMBLE_MEMBERS: ${ENSEMBLE_MEMBERS:-}
       ENSEMBLE_SYNTHESIZER: ${ENSEMBLE_SYNTHESIZER:-}
       ENSEMBLE_DEFAULT: ${ENSEMBLE_DEFAULT:-false}
+      # The time zone of the dates the Obsidian vault's notes carry; empty is UTC.
+      # Logs and the catalog stay in UTC. The vault itself is mounted by docker-compose.vault.yml,
+      # which `make up` adds when OBSIDIAN_VAULT is set (specs/016-obsidian-vault).
+      TZ: ${TZ:-}
 
     # The reranker runs inside this container, on the GPU when configured to.
     deploy:

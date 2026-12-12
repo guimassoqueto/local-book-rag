@@ -14,7 +14,8 @@ import gradio as gr
 from app.container import Container
 from app.generation.ensemble import EnsembleChoice
 from app.generation.ensemble_summaries import EnsembleSummary
-from app.interface.common import build_download, build_member_views, reports_errors
+from app.generation.summarization import ChapterSummary, SummaryFile
+from app.interface.common import Keeper, build_keeper, build_member_views, reports_errors
 from app.interface.formatting import (
     chapter_choices,
     ensemble_summary_report,
@@ -60,7 +61,13 @@ def build_summarization_tab(container: Container) -> SummarizationTab:
 
         report = gr.Markdown()
         summary_text = gr.Markdown(container=True, min_height=120)
-        download = build_download("Download the summary")
+        # "Save to vault" with the vault set, "Download the summary" without (specs/016-obsidian-vault).
+        keeper = build_keeper(
+            container.vault,
+            "Download the summary",
+            lambda summary: _summary_file(container, summary),
+            container.vault.save_summary,
+        )
         # A closed accordion for each model offered, which a request fills in its panel's order, each
         # with its member's report line, its whole summary and its download (specs/013-llm-ensemble,
         # contracts/interface.md). Built only with the ensemble on.
@@ -81,7 +88,7 @@ def build_summarization_tab(container: Container) -> SummarizationTab:
         model: str | None = None,
         fallbacks: list[str] | None = None,
         progress: gr.Progress = gr.Progress(),  # noqa: B008
-    ) -> tuple[str, str, str, str, gr.Button]:
+    ) -> tuple[Any, ...]:
         if not book_id or number is None:
             raise gr.Error("Choose a book and a chapter first.")
         # The progress shows what the service says, a model's failure and the next one included.
@@ -94,9 +101,8 @@ def build_summarization_tab(container: Container) -> SummarizationTab:
             model=model,
             fallbacks=tuple(fallbacks or ()),
         )
-        file = container.summaries.summary_file(summary)
         report_text = summary_report(summary, container.models)
-        return report_text, summary.text, file.name, file.text, gr.Button(interactive=True)
+        return report_text, summary.text, *keeper.offer(summary)
 
     @reports_errors
     def on_generate_with_ensemble(
@@ -147,12 +153,12 @@ def build_summarization_tab(container: Container) -> SummarizationTab:
             for member, view in zip(summary.members, views, strict=False)
         ]
         hidden = [view.hide() for view in views[len(shown) :]]
-        written = ensemble_summary_report(summary, container.models), *_final_view(container, summary)
+        written = ensemble_summary_report(summary, container.models), *_final_view(keeper, summary)
         yield (*written, *chain.from_iterable([*shown, *hidden]))
 
     book.change(on_book_change, inputs=book, outputs=chapter, api_visibility="private")
     inputs = [book, chapter, summary_type, language, choice.model, choice.fallbacks]
-    outputs = [report, summary_text, *download.components]
+    outputs = [report, summary_text, *keeper.components]
     # What the ensemble's handler yields while it waits: no output changes.
     unchanged = (gr.skip(),) * (len(outputs) + sum(len(view.components) for view in views))
     if not container.panels.enabled:
@@ -167,9 +173,15 @@ def build_summarization_tab(container: Container) -> SummarizationTab:
     return SummarizationTab(book, choice)
 
 
-def _final_view(container: Container, summary: EnsembleSummary) -> tuple[str, str, str, gr.Button]:
-    """The final summary, and its file for the download, offered only when there is one (FR-025)."""
+def _final_view(keeper: Keeper, summary: EnsembleSummary) -> tuple[Any, ...]:
+    """The final summary, offered to the download or the save only when there is one (FR-025)."""
     if summary.final is None:
-        return "", "", "", gr.Button(interactive=False)
-    file = container.ensemble_summaries.summary_file(summary)
-    return summary.final.text, file.name, file.text, gr.Button(interactive=True)
+        return "", *keeper.offer(None)
+    return summary.final.text, *keeper.offer(summary)
+
+
+def _summary_file(container: Container, summary: ChapterSummary | EnsembleSummary) -> SummaryFile:
+    """The file a download holds: a single model's summary, or an ensemble's final one."""
+    if isinstance(summary, EnsembleSummary):
+        return container.ensemble_summaries.summary_file(summary)  # type: ignore[union-attr]
+    return container.summaries.summary_file(summary)

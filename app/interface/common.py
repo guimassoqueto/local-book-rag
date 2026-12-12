@@ -11,6 +11,8 @@ from typing import Any, Literal, Protocol
 import gradio as gr
 
 from app.errors import BookRagError
+from app.interface.formatting import saved_status
+from app.services.vault_service import SavedNote, VaultService
 from app.utils.progress import Progress, ProgressView
 
 
@@ -144,6 +146,78 @@ def build_download(label: str, size: Literal["sm", "md", "lg"] = "lg") -> Downlo
     download = Download(gr.Textbox(visible=False), gr.Textbox(visible=False), button)
     button.click(None, inputs=[download.name, download.text], js=DOWNLOAD_JS, api_visibility="private")
     return download
+
+
+SAVE_TO_VAULT = "Save to vault"
+
+
+@dataclass(frozen=True)
+class Keeper:
+    """What sits under the final answer or summary: its download when the vault isn't set, and with
+    one, "Save to vault" and a status line in its place (specs/016-obsidian-vault, research.md R9).
+    Which one is fixed when the page is built, since the vault is read at startup.
+
+    Attributes:
+        download: the download, without a vault.
+        held: the answer or summary a save would keep, with a vault.
+        save: the "Save to vault" button, with a vault.
+        status: where a save says where its note went, with a vault.
+        file_of: the downloaded file of what is offered; None when there's none.
+    """
+
+    download: Download | None = None
+    held: gr.State | None = None
+    save: gr.Button | None = None
+    status: gr.Markdown | None = None
+    file_of: Callable[[Any], DownloadableFile | None] | None = None
+
+    @property
+    def components(self) -> list[Any]:
+        if self.download is not None:
+            return self.download.components
+        return [self.held, self.save, self.status]
+
+    def offer(self, item: Any | None) -> tuple[Any, ...]:
+        """The updates that offer what a save or a download would keep, or withdraw the last one when
+        there is none: before an answer, while a question runs, and when no model wrote one."""
+        if self.download is not None:
+            return self.download.offer(self.file_of(item) if item is not None else None)
+        return item, gr.Button(interactive=item is not None), ""
+
+
+def build_keeper(
+    vault: VaultService,
+    download_label: str,
+    file_of: Callable[[Any], DownloadableFile | None],
+    save_with: Callable[[Any], SavedNote],
+) -> Keeper:
+    """The download, or the save, under the final answer or summary, disabled until a handler offers
+    it something.
+
+    The save's click goes through reports_errors, so a refusal shows as an error and leaves the
+    button enabled, to save again once its cause is fixed. It is private: no endpoint saves to the
+    vault, where nobody would see where the note went (FR-029).
+
+    Args:
+        vault: the vault, which decides which of the two is built.
+        download_label: the download's label, without a vault.
+        file_of: the downloaded file of what is offered.
+        save_with: the service method that saves it.
+    """
+    if not vault.enabled:
+        return Keeper(download=build_download(download_label), file_of=file_of)
+    held = gr.State(None)
+    button = gr.Button(SAVE_TO_VAULT, interactive=False, size="lg")
+    status = gr.Markdown()
+
+    @reports_errors
+    def on_save(item: Any) -> tuple[gr.Button, str]:
+        if item is None:
+            raise gr.Error("There is nothing to save yet.")
+        return gr.Button(interactive=False), saved_status(save_with(item))
+
+    button.click(on_save, inputs=[held], outputs=[button, status], api_visibility="private")
+    return Keeper(held=held, save=button, status=status, file_of=file_of)
 
 
 @dataclass(frozen=True)

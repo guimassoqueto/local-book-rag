@@ -1,5 +1,7 @@
 """Replacing and removing books, and what happens when those go wrong."""
 
+import hashlib
+
 import pytest
 
 from app.errors import (
@@ -15,9 +17,12 @@ from app.errors import (
 )
 from app.ingestion.markdown_loader import MarkdownLoader
 from app.retrieval.base import RetrievalFilters
+from app.services.reset_service import CONFIRM_RESET_EVERYTHING, CONFIRM_RESET_INDEX
+from app.services.vault_service import VaultService
 from app.storage.catalog import BookCatalog, BookStatus
 from app.storage.chroma import ChunkStore
 from app.storage.repositories import OriginalDocuments, ProcessedDocuments, SummaryDocuments
+from app.storage.vault import VaultFolder
 from app.utils.progress import Progress
 from tests.fakes import FakeEmbedder
 from tests.library import MARKDOWN as MARKDOWN_TEXT
@@ -671,3 +676,39 @@ def test_originals_brought_back_after_an_index_reset_keep_the_files_name(library
 
     [book] = library.books.list_books()
     assert (book.title, book.author) == (NAMED, None)
+
+
+# The Obsidian vault outlives the library (specs/016-obsidian-vault, FR-026, SC-004): no library
+# operation reads or writes it, whatever it deletes.
+
+
+def vault_checksums(root):
+    return {
+        path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+def test_no_library_operation_touches_the_vault(library, tmp_path):
+    root = tmp_path / "vault"
+    root.mkdir()
+    vault = VaultService(VaultFolder(root), library.catalog, library.summarizer)
+    book = library.add(tmp_path)
+    other = library.books.add_book(upload(tmp_path, "other.md", other_text("the other")), "other.md")
+    for saved in (book, other):
+        vault.save_summary(library.summarizer.summarize(saved.book_id, 1, "brief"))
+    (root / "one" / "Mine.md").write_text("the owner's own note\n", encoding="utf-8")
+    before = vault_checksums(root)
+    assert len(before) == 5  # two cards, two summaries and the owner's note
+
+    library.books.replace_book(other.book_id, replacement(tmp_path), "new.md")
+    assert vault_checksums(root) == before
+    library.books.remove_book(other.book_id, other.book_id)
+    assert vault_checksums(root) == before
+    library.library.reindex_all()
+    assert vault_checksums(root) == before
+    library.resets.reset_index(CONFIRM_RESET_INDEX)
+    assert vault_checksums(root) == before
+    library.resets.reset_everything(CONFIRM_RESET_EVERYTHING)
+    assert vault_checksums(root) == before

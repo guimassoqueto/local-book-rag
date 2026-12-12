@@ -3,7 +3,14 @@ from pathlib import Path
 import pytest
 
 from app.config.loader import load_settings
-from app.config.settings import EnsembleSettings, EnvironmentSettings, read_ensemble_settings, read_provider_credentials
+from app.config.settings import (
+    EnsembleSettings,
+    EnvironmentSettings,
+    VaultSettings,
+    read_ensemble_settings,
+    read_provider_credentials,
+    read_vault_settings,
+)
 from app.errors import ConfigurationError
 
 
@@ -486,3 +493,27 @@ def test_with_the_flag_off_the_default_off_leaves_the_panel_unread():
 
     assert read_ensemble_settings(environ) == EnsembleSettings()
     assert "ENSEMBLE_MEMBERS" not in environ.read and "ENSEMBLE_SYNTHESIZER" not in environ.read
+
+
+# The Obsidian vault's settings (specs/016-obsidian-vault, contracts/configuration.md, Startup).
+
+
+@pytest.mark.parametrize("environ", [{}, {"VAULT_DIR": ""}, {"VAULT_DIR": "   "}, {"TZ": ""}])
+def test_a_vault_left_out_empty_or_blank_is_no_vault_and_no_zone_is_utc(environ):
+    assert read_vault_settings(environ) == VaultSettings()
+
+
+def test_the_vault_and_the_zone_are_read_stripped():
+    settings = read_vault_settings({"VAULT_DIR": " /app/vault ", "TZ": " America/Sao_Paulo "})
+
+    assert settings == VaultSettings(Path("/app/vault"), "America/Sao_Paulo")
+
+
+@pytest.mark.parametrize("zone", ["Mars/Olympus_Mons", "../etc/passwd", "America/"])
+def test_a_zone_the_container_doesnt_know_stops_the_app_naming_it(zone):
+    with pytest.raises(ConfigurationError) as raised:
+        read_vault_settings({"TZ": zone})
+
+    assert str(raised.value) == (
+        f"TZ={zone} names no time zone. Use a name such as America/Sao_Paulo, or leave it empty for UTC."
+    )

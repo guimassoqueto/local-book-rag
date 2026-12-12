@@ -88,7 +88,7 @@ def test_both_tabs_offer_it_and_it_answers_summarizes_and_shows_in_the_research_
     summarize = next(fn.fn for fn in interface.fns.values() if fn.api_name == "summarize")
 
     question = ("Where is the dog?", [], formatting.ALL_CHAPTERS, "Same as the question", "fc-a")
-    *_, (status, text, _, _, answer) = ask(*question)
+    *_, (status, text, _, _, answer, *_) = ask(*question)
     report, _, _, file_text, _ = summarize("book_001", 1, "brief", "Same as the book", "fc-b", ["fc-a"])
 
     assert len(dropdowns) == 2

@@ -10,6 +10,8 @@ from app.generation.cloud import ProviderCheck
 from app.generation.ensemble import create_panel_choices
 from app.generation.factory import CloudSetup, MissingSetting
 from app.services.health_service import HealthService
+from app.services.vault_service import VaultService
+from app.storage.vault import VaultFolder
 from app.utils.gpu import GpuStatus
 from app.utils.ollama_runtime import LoadedModel, ModelInfo
 from tests.fakes import FakeCloud, FakeLLM
@@ -278,3 +280,50 @@ def test_with_the_ensemble_off_the_rows_are_todays(settings, providers):
 
     assert off == check_list(settings, models, providers)
     assert "ensemble" not in [result.name for result in off]
+
+
+# The Obsidian vault (specs/016-obsidian-vault, contracts/configuration.md, doctor).
+
+
+def vault_checks(settings, vault, ensemble=None):
+    models, _ = cloud_choices(settings)
+    service = HealthService(
+        settings,
+        FakeRuntime(settings),
+        FakeChroma(),
+        FakeIndexes(),
+        lambda: GPU,
+        models=models,
+        panels=create_panel_choices(models, ensemble or EnsembleSettings()),
+        vault=vault,
+    )
+    return service.run()
+
+
+def test_without_a_vault_its_row_says_the_tabs_offer_downloads(settings):
+    [row] = [result for result in vault_checks(settings, VaultService.off()) if result.name == "vault"]
+
+    assert (row.ok, row.detail) == (True, "not set: the Chat and Summarization tabs offer downloads")
+
+
+def test_with_a_vault_its_row_names_it_and_the_zone_of_its_times_and_writes_nothing(settings, tmp_path):
+    for zone, shown in ((None, "UTC"), ("America/Sao_Paulo", "America/Sao_Paulo")):
+        [row] = [
+            result
+            for result in vault_checks(settings, VaultService(VaultFolder(tmp_path), timezone=zone))
+            if result.name == "vault"
+        ]
+
+        assert (row.ok, row.detail) == (
+            True,
+            f"writable at {tmp_path} (OBSIDIAN_VAULT on the host); times in {shown}",
+        )
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_vaults_row_comes_after_the_ensembles(settings):
+    ensemble = EnsembleSettings(True, ("fc-a", "fc-b"), settings.llm.model)
+
+    names = [result.name for result in vault_checks(settings, VaultService.off(), ensemble)]
+
+    assert names[-2:] == ["ensemble", "vault"]

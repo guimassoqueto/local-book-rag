@@ -19,6 +19,7 @@ devtools
 scripts
 Dockerfile
 docker-compose.yml
+docker-compose.vault.yml
 Makefile
 .pre-commit-config.yaml
 .tool-versions

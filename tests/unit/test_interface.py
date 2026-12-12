@@ -3,6 +3,7 @@ import json
 import re
 import threading
 import time
+from datetime import datetime
 
 import gradio as gr
 import pytest
@@ -13,7 +14,7 @@ from app.errors import BookNotFoundError, ModelFailedError, ServiceUnavailableEr
 from app.generation.base import FINISHED_BY_LENGTH, Attempt, FailureReason, Generation, Message
 from app.generation.choices import ModelChoices
 from app.generation.citations import citation_for
-from app.generation.ensemble import EnsembleOutcome, MemberOutcome, create_panel_choices
+from app.generation.ensemble import EnsembleOutcome, MemberOutcome, PanelChoices, create_panel_choices
 from app.generation.ensemble_answers import EnsembleAnswer, EnsembleAnswering
 from app.generation.ensemble_summaries import EnsembleSummarizer, EnsembleSummary, MemberSummary
 from app.generation.factory import CloudSetup
@@ -23,11 +24,13 @@ from app.generation.summarization import ChapterSummarizer, ChapterSummary
 from app.interface import formatting
 from app.interface.common import follow, reports_errors
 from app.interface.gradio_app import build_interface
-from app.retrieval.base import Passage
+from app.retrieval.base import Passage, RetrievalFilters
 from app.retrieval.pipeline import RetrievalResult
 from app.services.health_service import HealthService
 from app.services.library_service import ReindexReport
+from app.services.vault_service import VaultService
 from app.storage.catalog import Book, BookStatus, IndexRecord
+from app.storage.vault import VaultFolder
 from app.utils.gpu import GpuStatus
 from app.utils.ollama_runtime import LoadedModel
 from app.utils.progress import Outcome, Progress, ProgressView, StageSpec, StageView
@@ -273,8 +276,28 @@ def interface(library):
     return interface_on(library, ModelChoices.local_only(FakeLLM(["An answer about the dog [1]."])))
 
 
-def interface_on(library, models, summarizer=None):
-    """The whole interface, its questions going to the given models, and its summaries too if given."""
+def vault_over(library, root, questions, summaries, panels=None):
+    """The vault in `root`, saving as the container's would, with the time frozen; off without a root
+    (specs/016-obsidian-vault)."""
+    if root is None:
+        return VaultService.off()
+    panels = panels or PanelChoices.off()
+    return VaultService(
+        VaultFolder(root),
+        library.catalog,
+        summaries,
+        EnsembleSummarizer(library.settings, summaries, panels),
+        questions,
+        EnsembleAnswering(library.settings, questions, panels),
+        clock=lambda: VAULT_SAVED,
+    )
+
+
+def interface_on(library, models, summarizer=None, vault_root=None):
+    """The whole interface, its questions going to the given models, and its summaries too if given,
+    with the vault in `vault_root` if given."""
+    questions = QuestionAnsweringService(library.settings, library.retrieval, models)
+    summaries = summarizer or library.summarizer
     container = Container(
         settings=library.settings,
         environment=EnvironmentSettings(),
@@ -285,9 +308,10 @@ def interface_on(library, models, summarizer=None):
         library=library.library,
         resets=library.resets,
         retrieval=library.retrieval,
-        questions=QuestionAnsweringService(library.settings, library.retrieval, models),
-        summaries=summarizer or library.summarizer,
+        questions=questions,
+        summaries=summaries,
         models=models,
+        vault=vault_over(library, vault_root, questions, summaries),
     )
     return build_interface(container)
 
@@ -396,7 +420,7 @@ def test_a_question_streams_and_ends_with_the_full_answer(interface, library, tm
 
     assert "Searching" in updates[0][0]
     assert any("Writing the answer" in update[0] for update in updates)
-    status, text, sources, passages, full = updates[-1]
+    status, text, sources, passages, full, *_ = updates[-1]
     assert "Answered in" in status
     assert text == "An answer about the dog [1]."
     assert "**[1]**" in sources
@@ -1524,11 +1548,11 @@ def fake_rate_limit(name):
     return ModelFailedError(name, "fakecloud", FailureReason.RATE_LIMITED, label="FakeCloud")
 
 
-def ensemble_interface(library, scripted=None, local=None, default=False):
+def ensemble_interface(library, scripted=None, local=None, default=False, vault_root=None):
     """The whole interface with the ensemble on: the local model, and FakeCloud offering fc-a and
     fc-b, the default panel, and fc-c, the default synthesizer, each scripted unless given. With
-    `default`, the tabs open on the ensemble (ENSEMBLE_DEFAULT). Returns it with the models, by
-    name."""
+    `default`, the tabs open on the ensemble (ENSEMBLE_DEFAULT), and with `vault_root`, the vault is
+    there. Returns it with the models, by name."""
     llms = {
         "fc-a": fake_cloud("fc-a", [RESTS]),
         "fc-b": fake_cloud("fc-b", [JUMPS]),
@@ -1561,6 +1585,7 @@ def ensemble_interface(library, scripted=None, local=None, default=False):
         panels=panels,
         ensemble_answers=EnsembleAnswering(library.settings, questions, panels),
         ensemble_summaries=EnsembleSummarizer(library.settings, summarizer, panels),
+        vault=vault_over(library, vault_root, questions, summarizer, panels),
     )
     return build_interface(container), {**llms, "local": local}
 
@@ -1632,7 +1657,8 @@ def test_with_the_ensemble_off_the_tabs_and_the_ask_endpoint_are_as_before(cloud
         "Model",
         "If it fails, then",
     ]
-    assert len(ask.outputs) == 5
+    # Today's five, and the answer's download: its two hidden boxes and its button (specs/016-obsidian-vault, FR-005).
+    assert len(ask.outputs) == 8
 
 
 def test_with_the_ensemble_on_it_ends_the_model_choice_and_the_local_model_is_still_picked(library):
@@ -2149,8 +2175,22 @@ def test_a_single_models_answer_is_offered_too_and_hides_the_members(library, tm
     assert file_text.endswith("\n\n---\n\nWritten by `fake-llm`, a local model.\n")
 
 
-def test_with_the_ensemble_off_the_chat_tab_offers_no_download(cloud_interface):
-    assert not button_labelled(cloud_interface, "Download the answer")
+def test_with_the_ensemble_off_and_no_vault_a_single_models_answer_can_be_downloaded(
+    cloud_interface, library, tmp_path
+):
+    """specs/016-obsidian-vault FR-005, in place of specs/013's "the chat tab offers no download"."""
+    library.add(tmp_path)
+    ask = handler(cloud_interface, "ask")
+
+    updates = list(ask("Where is the dog?", [], formatting.ALL_CHAPTERS, "Same as the question", "fc-b"))
+
+    assert button_labelled(cloud_interface, "Download the answer").interactive is False
+    assert not button_labelled(cloud_interface, "Save to vault")
+    assert updates[0][5:] == ("", "", updates[0][7]) and updates[0][7].interactive is False
+    answer = updates[-1][4]
+    name, text, button = updates[-1][5:]
+    file = QuestionAnsweringService(library.settings, library.retrieval, cloud_models()).answer_file(answer)
+    assert (name, text) == (file.name, file.text) and button.interactive is True
 
 
 def research(interface, answer):
@@ -2597,3 +2637,162 @@ def test_a_page_left_open_across_a_restart_naming_a_model_no_longer_offered_is_r
         ask_ensemble(interface, members=["fc-a", "fc-z"])
 
     assert all(llm.calls == [] for llm in llms.values())
+
+
+# The Obsidian vault (specs/016-obsidian-vault, contracts/interface.md).
+
+VAULT_SAVED = datetime(2026, 12, 11, 22, 14)
+
+
+@pytest.fixture
+def vault_root(tmp_path):
+    root = tmp_path / "vault"
+    root.mkdir()
+    return root
+
+
+def vault_files(root):
+    return sorted(path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file())
+
+
+def keeper_of(interface, api_name):
+    """The keeper's components among an endpoint's outputs: the held item, "Save to vault" and the
+    status line, with a vault; the download's two hidden boxes and its button, without."""
+    event = next(fn for fn in interface.fns.values() if fn.api_name == api_name)
+    start = 2 if api_name == "summarize" else 5
+    return event.outputs[start : start + 3]
+
+
+def save_event(interface, button):
+    return next(fn for fn in interface.fns.values() if (button._id, "click") in fn.targets)
+
+
+def test_with_a_vault_the_summarization_tab_saves_its_summary_in_place_of_the_download(library, tmp_path, vault_root):
+    interface = interface_on(
+        library, ModelChoices.local_only(FakeLLM(["An answer about the dog [1]."])), vault_root=vault_root
+    )
+    book = library.add(tmp_path)
+    held, button, status = keeper_of(interface, "summarize")
+    assert isinstance(held, gr.State) and button.value == "Save to vault" and button.interactive is False
+    assert isinstance(status, gr.Markdown)
+    assert not button_labelled(interface, "Download the summary")
+
+    report, text, summary, offered, line = handler(interface, "summarize")(book.book_id, 1, "brief", "Same as the book")
+
+    assert isinstance(summary, ChapterSummary) and offered.interactive is True and line == ""
+    save = save_event(interface, button)
+    assert save.api_visibility == "private" and list(save.outputs) == [button, status]
+    after, said = save.fn(summary)
+    path = "one/Summaries/01 One.md"
+    assert after.interactive is False and said == f"Saved to the vault: {path}"
+    assert path in vault_files(vault_root)
+    assert save.fn(summary)[1] == f"Replaced chapter 1's summary in the vault: {path}"
+    assert library.summary_documents.saved() == []  # the save writes nothing into the library
+
+
+def test_a_refused_save_shows_as_an_error_and_leaves_the_button_as_it_was(library, tmp_path, vault_root):
+    interface = interface_on(
+        library, ModelChoices.local_only(FakeLLM(["An answer about the dog [1]."])), vault_root=vault_root
+    )
+    book = library.add(tmp_path)
+    _, button, _ = keeper_of(interface, "summarize")
+    *_, summary, _, _ = handler(interface, "summarize")(book.book_id, 1, "brief", "Same as the book")
+
+    with pytest.raises(gr.Error, match="no longer in the library"):
+        save_event(interface, button).fn(dataclasses.replace(summary, book_id="book_999"))
+
+    assert vault_files(vault_root) == []
+
+
+def test_with_a_vault_an_ensembles_final_summary_is_saved_and_its_members_keep_their_downloads(
+    library, tmp_path, vault_root
+):
+    interface, _ = ensemble_interface(library, summary_models(), vault_root=vault_root)
+    _, button, _ = keeper_of(interface, "summarize")
+
+    last = summarize_with_ensemble(interface, library, tmp_path)
+
+    summary, offered = last[2], last[3]
+    assert isinstance(summary, EnsembleSummary) and offered.interactive is True
+    # The panel's two members, of the views built for every model offered.
+    assert [place[4].interactive for place in summary_places(last[5:])[:2]] == [True, True]
+    save_event(interface, button).fn(summary)
+    assert "one/Summaries/01 One.md" in vault_files(vault_root)
+
+
+def test_with_a_vault_a_failed_synthesis_leaves_nothing_to_save(library, tmp_path, vault_root):
+    failing = fake_cloud("fc-c", fail=fake_rate_limit("fc-c"))
+    interface, _ = ensemble_interface(library, summary_models(**{"fc-c": failing}), vault_root=vault_root)
+
+    last = summarize_with_ensemble(interface, library, tmp_path)
+
+    assert last[2] is None and last[3].interactive is False
+
+
+def test_with_a_vault_the_chat_tab_saves_a_single_models_answer_by_the_filters_it_was_asked_with(
+    library, tmp_path, vault_root
+):
+    interface = interface_on(
+        library, ModelChoices.local_only(FakeLLM(["An answer about the dog [1]."])), vault_root=vault_root
+    )
+    book = library.add(tmp_path)
+    held, button, status = keeper_of(interface, "ask")
+    assert button.value == "Save to vault" and not button_labelled(interface, "Download the answer")
+
+    updates = list(handler(interface, "ask")("Where is the dog?", [book.book_id], 2, "Same as the question"))
+
+    assert updates[0][5] is None and updates[0][6].interactive is False and updates[0][7] == ""
+    asked, offered, line = updates[-1][5:8]
+    assert asked.filters == RetrievalFilters((book.book_id,), (2,)) and offered.interactive is True and line == ""
+    # The dropdowns may have changed since: the save takes the filters kept with the answer.
+    _, said = save_event(interface, button).fn(asked)
+    assert said == "Saved to the vault: one/Questions and answers.md"
+    # A second save adds a second entry to the same file.
+    assert save_event(interface, button).fn(asked)[1] == said
+    text = (vault_root / "one" / "Questions and answers.md").read_text(encoding="utf-8")
+    assert text.count("## Where is the dog?\n\nAsked of chapter 2, Two.\n") == 2
+
+
+def test_with_a_vault_the_chat_tab_saves_an_ensembles_answer_and_its_members_keep_their_downloads(
+    library, tmp_path, vault_root
+):
+    library.add(tmp_path)
+    interface, _ = ensemble_interface(library, vault_root=vault_root)
+    _, button, _ = keeper_of(interface, "ask")
+
+    updates = ask_ensemble(interface)
+
+    assert updates[0][5] is None and updates[0][6].interactive is False
+    asked, offered = updates[-1][5:7]
+    assert isinstance(asked.answer, EnsembleAnswer) and offered.interactive is True
+    # Each member's download, as the last update that changed it left it.
+    buttons = [[place[4] for place in places_of(update)] for update in updates]
+    last = [next(row[index] for row in reversed(buttons) if isinstance(row[index], gr.Button)) for index in (0, 1)]
+    assert [button.interactive for button in last] == [True, True]
+    assert save_event(interface, button).fn(asked)[1].startswith("Saved to the vault: ")
+
+
+@pytest.mark.parametrize(
+    "scripted",
+    [
+        {"fc-c": fake_cloud("fc-c", fail=fake_rate_limit("fc-c"))},  # the synthesizer failed
+        {"fc-c": fake_cloud("fc-c", [SYNTHESIS], context_size=10)},  # nothing retrieved
+    ],
+)
+def test_with_a_vault_an_answer_no_model_wrote_leaves_nothing_to_save(library, tmp_path, vault_root, scripted):
+    library.add(tmp_path)
+    interface, _ = ensemble_interface(library, scripted, vault_root=vault_root)
+
+    last = ask_ensemble(interface)[-1]
+
+    assert last[5] is None and last[6].interactive is False
+
+
+def test_no_endpoint_saves_to_the_vault(library, vault_root):
+    """FR-029: a script saves through the commands, where the note's path is printed."""
+    interface, _ = ensemble_interface(library, vault_root=vault_root)
+    saves = [save_event(interface, keeper_of(interface, name)[1]) for name in ("ask", "summarize")]
+
+    assert all(save.api_visibility == "private" for save in saves)
+    public = [fn.api_name for fn in interface.fns.values() if fn.api_visibility != "private"]
+    assert not [name for name in public if "vault" in str(name) or "save" in str(name)]

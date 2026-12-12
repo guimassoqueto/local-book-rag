@@ -12,8 +12,8 @@ from app.errors import AllModelsFailedError
 from app.generation.base import AttemptFailed, TextDelta
 from app.generation.ensemble import EnsembleChoice, SingleChoice
 from app.generation.ensemble_answers import EnsembleAnswer, FinalStarted, MemberDelta, MemberDone, MembersAsked
-from app.generation.question_answering import Answer
-from app.interface.common import Download, MemberView, build_download, build_member_views, reports_errors
+from app.generation.question_answering import Answer, AnswerFile
+from app.interface.common import Keeper, MemberView, build_keeper, build_member_views, reports_errors
 from app.interface.formatting import (
     ALL_CHAPTERS,
     WRITING,
@@ -39,6 +39,17 @@ from app.retrieval.base import RetrievalFilters
 from app.retrieval.pipeline import RetrievalResult
 
 SAME_AS_QUESTION = "Same as the question"
+
+
+@dataclass(frozen=True)
+class AskedAnswer:
+    """An answer, with what it was asked with, for the save: the books, the chapter and the language
+    chosen when "Ask" was clicked, which the dropdowns may no longer show (specs/016-obsidian-vault,
+    research.md R8 and R9)."""
+
+    answer: Answer | EnsembleAnswer
+    filters: RetrievalFilters
+    language: str | None
 
 
 @dataclass(frozen=True)
@@ -82,10 +93,16 @@ def build_chat_tab(container: Container) -> ChatTab:
         status = gr.Markdown()
         answer = gr.Markdown(label="Answer", container=True, min_height=120)
         sources = gr.Markdown(label="Sources")
-        # The final answer's download, then a closed accordion for each model offered, which a
-        # request fills in its panel's order (specs/013-llm-ensemble, contracts/interface.md). Built
-        # only with the ensemble on: without it, the tab is as it was.
-        download = build_download("Download the answer") if container.panels.enabled else None
+        # Under the final answer, "Save to vault" with the vault set, and "Download the answer"
+        # without, whichever model wrote it (specs/016-obsidian-vault, FR-005). Then a closed
+        # accordion for each model offered, which a request fills in its panel's order
+        # (specs/013-llm-ensemble, contracts/interface.md), built only with the ensemble on.
+        keeper = build_keeper(
+            container.vault,
+            "Download the answer",
+            lambda asked: _answer_file(container, asked.answer),
+            lambda asked: container.vault.save_answer(asked.answer, asked.filters, asked.language),
+        )
         views = build_member_views(len(container.panels.offered()), "answer") if container.panels.enabled else []
         with gr.Accordion("Retrieved passages", open=False):
             passages = gr.Markdown()
@@ -117,7 +134,8 @@ def build_chat_tab(container: Container) -> ChatTab:
         fallbacks: list[str] | None = None,
     ) -> Iterator[tuple[Any, ...]]:
         filters, language = request(text, selected, number, target)
-        yield from _single(container, text, filters, language, SingleChoice(model, tuple(fallbacks or ())))
+        single = _single(container, text, filters, language, SingleChoice(model, tuple(fallbacks or ())))
+        yield from _offering(container, keeper, single, filters, language)
 
     @reports_errors
     def on_ask_with_ensemble(
@@ -134,33 +152,58 @@ def build_chat_tab(container: Container) -> ChatTab:
         picked = model == ENSEMBLE_CHOICE
         panel, writer = tab_panel(members, synthesizer) if picked else (None, None)
         choice = container.panels.choose(picked, None if picked else model, fallbacks or (), panel, writer)
-        assert download is not None
         if isinstance(choice, EnsembleChoice):
-            yield from _ensemble(container, text, filters, language, choice, download, views)
+            yield from _ensemble(container, text, filters, language, choice, keeper, views)
             return
-        for position, update in enumerate(_single(container, text, filters, language, choice)):
-            # A request to one model offers its answer's file, and hides the members a request to
-            # the ensemble showed.
-            full = update[-1]
-            if isinstance(full, Answer):
-                file = download.offer(container.questions.answer_file(full))
-            else:
-                file = download.offer(None) if position == 0 else (gr.skip(),) * 3
+        single = _single(container, text, filters, language, choice)
+        for position, update in enumerate(_offering(container, keeper, single, filters, language)):
+            # A request to one model hides the members a request to the ensemble showed.
             places = (view.hide() if position == 0 else MemberView.skip() for view in views)
-            yield (*update, *file, *chain.from_iterable(places))
+            yield (*update, *chain.from_iterable(places))
 
     books.change(on_books_change, inputs=books, outputs=chapter, api_visibility="private")
-    outputs = [status, answer, sources, passages, last_answer]
+    outputs = [status, answer, sources, passages, last_answer, *keeper.components]
     inputs = [question, books, chapter, language, choice.model, choice.fallbacks]
-    if download is not None:
+    if container.panels.enabled:
         inputs += [choice.members, choice.synthesizer]
         places = [component for view in views for component in view.components]
-        answered = ask.click(
-            on_ask_with_ensemble, inputs=inputs, outputs=[*outputs, *download.components, *places], api_name="ask"
-        )
+        answered = ask.click(on_ask_with_ensemble, inputs=inputs, outputs=[*outputs, *places], api_name="ask")
     else:
         answered = ask.click(on_ask, inputs=inputs, outputs=outputs, api_name="ask")
     return ChatTab(books, last_answer, answered, choice)
+
+
+def _answer_file(container: Container, answer: Answer | EnsembleAnswer) -> AnswerFile | None:
+    """The file a download holds, None when no model wrote the answer: nothing was retrieved, every
+    member found nothing, or the synthesizer failed."""
+    if isinstance(answer, EnsembleAnswer):
+        return container.ensemble_answers.answer_file(answer)  # type: ignore[union-attr]
+    return container.questions.answer_file(answer)
+
+
+def _kept(
+    container: Container, answer: Answer | EnsembleAnswer, filters: RetrievalFilters, language: str | None
+) -> AskedAnswer | None:
+    """What the keeper is offered for an answer: nothing when no model wrote it."""
+    return AskedAnswer(answer, filters, language) if _answer_file(container, answer) is not None else None
+
+
+def _offering(
+    container: Container,
+    keeper: Keeper,
+    updates: Iterator[tuple[Any, ...]],
+    filters: RetrievalFilters,
+    language: str | None,
+) -> Iterator[tuple[Any, ...]]:
+    """A single model's updates, each followed by the keeper's: withdrawn while the question runs,
+    then offered the answer, when a model wrote one."""
+    for position, update in enumerate(updates):
+        full = update[-1]
+        if isinstance(full, Answer):
+            offer = keeper.offer(_kept(container, full, filters, language))
+        else:
+            offer = keeper.offer(None) if position == 0 else (gr.skip(),) * len(keeper.components)
+        yield (*update, *offer)
 
 
 def _single(
@@ -203,7 +246,7 @@ def _ensemble(
     filters: RetrievalFilters,
     language: str | None,
     choice: EnsembleChoice,
-    download: Download,
+    keeper: Keeper,
     views: Sequence[MemberView],
 ) -> Iterator[tuple[Any, ...]]:
     """A question to the ensemble: each update names what it changes, and skips the rest (research.md
@@ -218,15 +261,16 @@ def _ensemble(
         sources: Any = skip,
         passages: Any = skip,
         last: Any = skip,
-        file: tuple[Any, ...] = (skip,) * 3,
+        file: tuple[Any, ...] | None = None,
         changed: dict[int, tuple[Any, ...]] | None = None,
     ) -> tuple[Any, ...]:
         changed = changed or {}
+        file = file or (skip,) * len(keeper.components)
         places = (changed.get(index, MemberView.skip()) for index in range(len(views)))
         return (status, answer, sources, passages, last, *file, *chain.from_iterable(places))
 
     hidden = {index: view.hide() for index, view in enumerate(views)}
-    yield update("Searching the books…", "", "", "", None, download.offer(None), hidden)
+    yield update("Searching the books…", "", "", "", None, keeper.offer(None), hidden)
     texts = [""] * len(members)
     waiting = list(range(len(members)))
     found = 0
@@ -266,7 +310,7 @@ def _ensemble(
                     ensemble_sources_markdown(event),
                     ensemble_passages_markdown(event),
                     event,
-                    download.offer(container.ensemble_answers.answer_file(event)),
+                    keeper.offer(_kept(container, event, filters, language)),
                     # Nothing retrieved asked no member: none shows.
                     {} if event.members else hidden,
                 )

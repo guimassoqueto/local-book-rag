@@ -39,3 +39,11 @@ def test_a_call_that_names_no_model_goes_to_the_local_model_whatever_the_tabs_op
         [model] = [parameter for parameter in endpoints[name]["parameters"] if parameter["label"] == "Model"]
         assert model["parameter_default"] == local
     assert not [name for name in endpoints if "page_load" in name]
+
+
+def test_no_endpoint_saves_to_the_vault(client):
+    """specs/016-obsidian-vault FR-029: the save's click is private, set or not, and a script saves
+    through the commands' --vault, which print where the note went."""
+    endpoints = client.view_api(return_format="dict", print_info=False)["named_endpoints"]
+
+    assert not [name for name in endpoints if "vault" in name or "save" in name]
