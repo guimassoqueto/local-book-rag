@@ -1086,7 +1086,17 @@ or summary was one loose file at a time, and one kept only in the app container 
 one, against Principle II's "nothing is kept in a volume or a host folder". The amendment allows that
 one folder, and only for the owner's notes: nothing in the library reads it, and no library
 operation, `reset-everything` included, touches it. Pruning the containers still leaves none of the
-library behind.
+library behind. A second amendment (3.4.0) let the app add an answer at the end of a questions
+file, keeping everything the file held, the one change to a file besides replacing a summary.
+
+**The first layout was replaced once the owner read it in Obsidian.** The first implementation made,
+at a book's first save, a folder and a note for every chapter, then a note for each summary type and
+one for each answer, named by the minute it was saved. Read in Obsidian, a chapter's summary was hard
+to find among them, and a book's answers were scattered across its chapters' folders. The owner
+chose a book's folder with its card, a `Summaries` folder with one summary per chapter, and one file
+with every question asked about the book; no name carries a date. Nothing migrates the first
+layout's notes: its book note is a card, found by its checksum, and its other notes are ignored and
+left as they were. It was never released, and the owner had emptied their vault.
 
 **Saved when the owner asks, not automatically.** Every question and summary would otherwise become a
 note, failed experiments and repeated questions included, and the vault would need the cleanup the
@@ -1098,33 +1108,65 @@ answer" only with the ensemble on. The owner asked that the tabs offer downloads
 set, so a single model's answer gained the download too, and `/ask`'s outputs gained its three
 components.
 
-**A summary replaces the one of its chapter and type, whatever its language or model.** The owner
-asked for one summary per chapter; the type was added because a brief and a standard summary serve
-different readings. The language isn't part of it: a summary in another language replaces the last
-one, since keeping one per language would let stale ones pile up unseen. The note is found by its
-`summary-type` property, not its name, so a note the owner renamed is still the one replaced. The
-replacement takes the owner's edits to that note with it, which the README says: the chapter note,
+**One summary per chapter, replaced whatever its type, language or model.** The owner reads a
+chapter through one summary: the first layout kept one per type, and the brief and the standard
+summary of a chapter sat side by side, each out of date in its own way. The latest one asked for is
+the one kept, and a summary in another language replaces the last one too, since keeping one per
+language would let stale ones pile up unseen. The note is found by its `chapter` property, not its
+name, so one the owner renamed, or moved within the book's folder, is still the one replaced. The
+replacement takes the owner's edits to that note with it, which the README says: the book's card,
 which the app never changes, is where the owner's thoughts go.
 
-**Answers are filed by what they cite.** An answer's chapter is the one its citations point to, or the
-one the question named, so it lands beside that chapter's summaries. One that spans chapters goes to
-its book's `Questions`, and one that spans books to the vault's. The filters are kept with the answer
-from the moment "Ask" was clicked: reading the dropdowns at the save would file it by whatever the
-owner chose since. Only resolved citations count, never the numbers a model invented.
+**One questions file per book, and one for the vault, filed by what was asked.** The owner reads a
+book's questions as one running record, not as a file per question. An answer goes to its book's
+file when the question was asked of that book, or of chapters of it; to the vault's when it was asked
+of several books, even when the answer cites only one, as the owner chose: the question was about
+the books together, and splitting it by what one answer happened to cite would scatter a comparison.
+Only a question asked of the whole library is filed by what it cites: its book's file when every
+citation is in one book, the vault's otherwise. The filters are kept with the answer from the moment
+"Ask" was clicked: reading the dropdowns at the save would file it by whatever the owner chose since.
+Only resolved citations count, never the numbers a model invented.
+
+**An entry is made from the download's parts.** `answer_parts()` gives the question, the answer, the
+source lines, the warning on invented numbers and the closing note, which the download joins as
+before, byte for byte, and the entry joins under the question's `##` heading, with a line saying
+what it was asked of and the date it was saved. Building the entry from the download's text would
+mean finding its title and its sources section in a model's output. The answer's own headings move
+two levels down, outside fenced code, so that a model's `#` or `##` sits under the question in
+Obsidian's outline, not beside it; no other character changes.
+
+**An answer is added by writing the file whole, once it's checked unchanged.** Principle II asks for
+a questions file written whole or not at all, and `O_APPEND` isn't: a crash during the write leaves
+part of an entry. So the app reads the file's bytes and its identity (inode, size, modification
+time), writes them with the entry into a temporary file, reads the identity again, and renames the
+temporary file into place only if nothing changed; otherwise it starts again, and refuses after
+three tries. The bytes are never decoded, so the owner's text keeps every byte. Obsidian saves what
+the owner types about two seconds after they stop, and merges a change made on disk into a note
+open with unsaved edits, which users report can go wrong: the README says not to type in a
+questions file while an answer is saved to it.
+
+**Saves hold a lock on the vault's folder, not a lock file.** Two saves to one questions file, from
+the tabs' server and a command run beside it, could each read the file before the other's rename,
+and one entry would be lost. `fcntl.flock` on the vault's folder itself serializes them across
+processes and threads for a whole save, and writes nothing; a lock file would be a file in the vault
+the owner never saved. A file system that refuses the lock falls back to one inside the process.
 
 **A book is found by its checksum, not its folder's name.** The checksum is the book's identity
 (Principle II), while its ID changes when the library is emptied and rebuilt, which `make up` does
-after any change. The book note carries it, so a folder the owner renamed or moved keeps receiving
-the book's notes. Two book notes with one checksum refuse the save, naming both, rather than pick
-one: picking could replace a summary in a folder the owner meant to retire. The same holds for two
-summaries of one type in a chapter, and two notes of one chapter.
+after any change. The book's card carries it, so a folder the owner renamed or moved keeps receiving
+the book's notes. Two cards with one checksum refuse the save, naming both, rather than pick one:
+picking could replace a summary in a folder the owner meant to retire. The same holds for two
+summaries of one chapter, and two questions files of one book or of the vault. A note belongs to the
+nearest folder above it that holds a card, so a book's folder moved inside another's keeps its notes
+apart.
 
 **Nothing is deleted, and a note is written whole or not at all.** A note goes through a hidden
 temporary file in its own folder, synced, then renamed into place: a crash leaves the old note or
 the new one, and Obsidian never reads half of one. A new note takes its name through a hard link,
 which fails rather than replace a file that appeared since the scan; a file system that refuses hard
-links falls back to a check and a rename under a lock. The only file ever removed is the app's own
-temporary file, after a failure.
+links falls back to a check and a rename under a lock. An answer added to a questions file goes
+through the same temporary file and rename. The only file ever removed is the app's own temporary
+file, after a failure.
 
 **Startup checks the vault without writing to it.** A probe file would be a write the owner didn't
 ask for. The check reads the folder's mode instead (`os.access`), and the mount itself refuses a
@@ -1137,9 +1179,9 @@ mount, and `make up` adds it only when the setting holds a path, as Compose reso
 `config --environment`, which holds the API keys too, is printed. A plain `docker compose up` starts
 the app without the vault, which is what an unset vault means.
 
-**`TZ` sets the time in the notes, and the properties carry no offset.** An answer note's name starts
-with the minute it was saved, and in UTC an answer saved at 22:00 in São Paulo would carry the next
-day's date. Obsidian's date-time property takes `2020-08-21T10:30:00`, with no offset, so a value
+**`TZ` sets the time in the notes, and the properties carry no offset.** A summary's `saved` property
+and an entry's closing line carry the date and time it was saved, and in UTC an answer saved at
+22:00 in São Paulo would carry the next day's date. No name carries one. Obsidian's date-time property takes `2020-08-21T10:30:00`, with no offset, so a value
 with one would show as text. Logs, the catalog and benchmarks already write UTC explicitly, so `TZ`
 changes nothing else. A zone the container doesn't know stops it at startup.
 
@@ -1156,8 +1198,10 @@ citation whose source was missing. `gpt-oss:20b` ended a Chat answer with `[1][6
 was the sixth: the note showed `[6]` with nothing to say it pointed nowhere. The file now carries the tab's own line,
 from one function that the tab, the download and the note share.
 
-**Links are paths from the vault's root.** Every book has its "01 Introduction" note, and a link by
-name alone would point at whichever Obsidian found first.
+**Links are paths from the vault's root.** Every book has its `Questions and answers`, and its
+summaries are named by chapter, so two books each have their "01 Introduction": a link by name alone
+would point at whichever Obsidian found first. An entry links a chapter's summary only when the vault
+holds one, so that every link the app writes leads to a note.
 
 **The save isn't in the HTTP API.** The save's click is private: a script would get no status line
 to say where the note went. Scripts save through `ask --vault` and `summarize --vault`, which check

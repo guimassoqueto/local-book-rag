@@ -152,6 +152,26 @@ class AnswerFile:
 
 
 @dataclass(frozen=True)
+class AnswerParts:
+    """What a downloaded answer is made of, which a vault's entry is written from too
+    (specs/016-obsidian-vault, research.md R13).
+
+    Attributes:
+        question: the question, its whitespace collapsed.
+        text: the answer as the tab shows it.
+        sources: a line for each source it cites, `[n] reference`, in the order of their numbers.
+        invented: the warning naming the numbers that point to no passage, or None.
+        note: the closing note, naming the model that wrote it.
+    """
+
+    question: str
+    text: str
+    sources: tuple[str, ...]
+    invented: str | None
+    note: str
+
+
+@dataclass(frozen=True)
 class Reply:
     """What a model's reply says, whichever way that model writes it."""
 
@@ -224,6 +244,18 @@ def invented_note(numbers: Sequence[int]) -> str:
     return f"⚠️ The model cited sources that don't exist: {', '.join(str(number) for number in numbers)}."
 
 
+def answer_text(parts: AnswerParts) -> str:
+    """A downloaded answer's text: the question as its title, the answer, its sources, the numbers that
+    point to no passage, and the closing note after a rule."""
+    blocks = [f"# {parts.question}", parts.text]
+    if parts.sources:
+        blocks.append("## Sources\n\n" + "\n".join(f"- {line}" for line in parts.sources))
+    if parts.invented:
+        blocks.append(parts.invented)
+    blocks += ["---", parts.note]
+    return "\n\n".join(blocks) + "\n"
+
+
 class QuestionAnsweringService:
     def __init__(self, settings: Settings, retrieval: RetrievalService, models: ModelChoices) -> None:
         self._settings = settings
@@ -252,18 +284,29 @@ class QuestionAnsweringService:
             author: a model to name at the end of the file's name too: a panel member's, whose
                 answer would otherwise have the final one's name.
         """
-        if answer.generation is None:
+        parts = self.answer_parts(answer, note)
+        if parts is None:
             return None
-        blocks = [f"# {' '.join(answer.question.split())}", answer.text.strip()]
-        if answer.citations:
-            sources = "\n".join(f"- [{citation.number}] {citation.reference}" for citation in answer.citations)
-            blocks.append(f"## Sources\n\n{sources}")
-        if answer.invented_citations:
-            blocks.append(invented_note(answer.invented_citations))
-        blocks += ["---", note or f"Written by `{answer.model}`, {self.origin_of(answer.provider)}."]
         question = name_part(answer.question)
         head = f"answer_{question}" if question else "answer"
-        return AnswerFile(file_name(head, [name_part(author)] if author else []), "\n\n".join(blocks) + "\n")
+        return AnswerFile(file_name(head, [name_part(author)] if author else []), answer_text(parts))
+
+    def answer_parts(self, answer: Answer, note: str | None = None) -> AnswerParts | None:
+        """What the answer's file is made of, or None when no model wrote it (research.md R13).
+
+        Args:
+            answer: the answer.
+            note: the closing note, in place of the one naming the model that wrote it.
+        """
+        if answer.generation is None:
+            return None
+        return AnswerParts(
+            question=" ".join(answer.question.split()),
+            text=answer.text.strip(),
+            sources=tuple(f"[{citation.number}] {citation.reference}" for citation in answer.citations),
+            invented=invented_note(answer.invented_citations) if answer.invented_citations else None,
+            note=note or f"Written by `{answer.model}`, {self.origin_of(answer.provider)}.",
+        )
 
     def answer(
         self,

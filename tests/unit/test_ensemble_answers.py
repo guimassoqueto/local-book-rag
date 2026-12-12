@@ -966,3 +966,48 @@ def test_a_members_file_names_its_model_and_a_failed_member_has_none(settings):
     assert answered.text.endswith(
         "\n\n---\n\nWritten by `fc-b`, a cloud model from FakeCloud, as a member of the ensemble's panel.\n"
     )
+
+
+# The final answer's parts, which its file and a vault's entry are made of (specs/016-obsidian-vault,
+# research.md R13)
+
+
+def test_the_final_answers_parts_carry_the_ensembles_note_and_make_its_file(settings):
+    a, b = cloud("fc-a", ["Alpha [1]."]), cloud("fc-b", ["Beta [2]."])
+    seed = seed_drawing(1)
+    service, _ = ensemble(settings, [a, b], cloud("fc-c", ["The final [1][9]."]), random=lambda: Random(seed))
+    answer = service.answer(QUESTION, RetrievalFilters())
+
+    parts = service.answer_parts(answer)
+
+    assert (parts.question, parts.text, parts.invented) == (
+        "What is opportunity cost?",
+        "The final [1][9].",
+        "⚠️ The model cited sources that don't exist: 9.",
+    )
+    assert parts.sources == (f"[1] {answer.final.citations[0].reference}",)
+    assert parts.note == (
+        "Synthesized by `fc-c`, a cloud model from FakeCloud, from answers by `fc-a` (FakeCloud) and "
+        "`fc-b` (FakeCloud)."
+    )
+    assert service.answer_file(answer).text.endswith(f"\n\n{parts.invented}\n\n---\n\n{parts.note}\n")
+
+
+def test_the_local_models_parts_name_the_members_that_failed(settings):
+    a = cloud("fc-a", fail=failure(FailureReason.RATE_LIMITED, "fc-a"))
+    b = cloud("fc-b", fail=failure(FailureReason.OUTAGE, "fc-b"))
+    service, _ = ensemble(settings, [a, b], cloud("fc-c"))
+
+    parts = service.answer_parts(service.answer(QUESTION, RetrievalFilters()))
+
+    assert parts.note == (
+        f"Written by `{LOCAL}`, a local model, after every member of the panel failed: `fc-a` (FakeCloud) and "
+        "`fc-b` (FakeCloud)."
+    )
+
+
+def test_without_a_final_answer_there_are_no_parts(settings):
+    failed = cloud("fc-c", fail=failure(FailureReason.RATE_LIMITED, "fc-c"))
+    service, _ = ensemble(settings, [cloud("fc-a"), cloud("fc-b")], failed)
+
+    assert service.answer_parts(service.answer(QUESTION, RetrievalFilters())) is None

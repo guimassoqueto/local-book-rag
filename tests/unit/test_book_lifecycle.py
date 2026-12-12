@@ -700,7 +700,7 @@ def test_no_library_operation_touches_the_vault(library, tmp_path):
         vault.save_summary(library.summarizer.summarize(saved.book_id, 1, "brief"))
     (root / "one" / "Mine.md").write_text("the owner's own note\n", encoding="utf-8")
     before = vault_checksums(root)
-    assert len(before) == 9
+    assert len(before) == 5  # two cards, two summaries and the owner's note
 
     library.books.replace_book(other.book_id, replacement(tmp_path), "new.md")
     assert vault_checksums(root) == before

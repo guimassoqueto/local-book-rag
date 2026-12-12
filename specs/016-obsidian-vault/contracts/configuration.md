@@ -10,8 +10,8 @@
 # the library; the vault itself is never emptied.
 OBSIDIAN_VAULT=
 
-# The time zone of the dates in the vault's note names and properties, such as
-# America/Sao_Paulo. Empty is UTC. Logs and the catalog stay in UTC.
+# The time zone of the dates the vault's notes carry, such as America/Sao_Paulo. Empty is
+# UTC. Logs and the catalog stay in UTC.
 TZ=
 ```
 

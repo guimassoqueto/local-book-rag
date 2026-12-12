@@ -2683,10 +2683,10 @@ def test_with_a_vault_the_summarization_tab_saves_its_summary_in_place_of_the_do
     save = save_event(interface, button)
     assert save.api_visibility == "private" and list(save.outputs) == [button, status]
     after, said = save.fn(summary)
-    path = "one/01 One/01 One - brief summary.md"
+    path = "one/Summaries/01 One.md"
     assert after.interactive is False and said == f"Saved to the vault: {path}"
     assert path in vault_files(vault_root)
-    assert save.fn(summary)[1] == f"Replaced the brief summary in the vault: {path}"
+    assert save.fn(summary)[1] == f"Replaced chapter 1's summary in the vault: {path}"
     assert library.summary_documents.saved() == []  # the save writes nothing into the library
 
 
@@ -2717,7 +2717,7 @@ def test_with_a_vault_an_ensembles_final_summary_is_saved_and_its_members_keep_t
     # The panel's two members, of the views built for every model offered.
     assert [place[4].interactive for place in summary_places(last[5:])[:2]] == [True, True]
     save_event(interface, button).fn(summary)
-    assert "one/01 One/01 One - brief summary.md" in vault_files(vault_root)
+    assert "one/Summaries/01 One.md" in vault_files(vault_root)
 
 
 def test_with_a_vault_a_failed_synthesis_leaves_nothing_to_save(library, tmp_path, vault_root):
@@ -2746,7 +2746,11 @@ def test_with_a_vault_the_chat_tab_saves_a_single_models_answer_by_the_filters_i
     assert asked.filters == RetrievalFilters((book.book_id,), (2,)) and offered.interactive is True and line == ""
     # The dropdowns may have changed since: the save takes the filters kept with the answer.
     _, said = save_event(interface, button).fn(asked)
-    assert said == "Saved to the vault: one/02 Two/2026-12-11 2214 Where is the dog.md"
+    assert said == "Saved to the vault: one/Questions and answers.md"
+    # A second save adds a second entry to the same file.
+    assert save_event(interface, button).fn(asked)[1] == said
+    text = (vault_root / "one" / "Questions and answers.md").read_text(encoding="utf-8")
+    assert text.count("## Where is the dog?\n\nAsked of chapter 2, Two.\n") == 2
 
 
 def test_with_a_vault_the_chat_tab_saves_an_ensembles_answer_and_its_members_keep_their_downloads(

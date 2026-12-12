@@ -398,7 +398,7 @@ Under the final answer, the Chat tab offers "Download the answer", a Markdown fi
 question as its title, the answer, its sources, and a note naming the model. When the model cited a
 number that matches no passage it was given, the file says so under the sources, as the tab does:
 `⚠️ The model cited sources that don't exist: 6.` With the Obsidian vault set, "Save to vault" takes
-its place.
+its place, and adds the answer at the end of its book's questions file (see Obsidian vault).
 
 Answers come from the retrieved passages, with numbered citations that resolve to the book,
 chapter and section. When the passages don't hold the answer, the model is told to say so
@@ -491,8 +491,9 @@ the chapter, and a line naming the type. Then comes the summary as the tab shows
 citations and references, and, after a rule, a note naming the model that wrote it: ``Written by
 `gpt-oss:20b`, a local model.``, or which cloud provider's model it was. The browser makes the file
 from the page, so a download works however long after the summary was made, and reaches no
-server. With the vault set, "Save to vault" takes its place, and keeps the summary in its chapter's
-folder, in place of the last one of its type (see Obsidian vault). Keeping a summary in the library,
+server. With the vault set, "Save to vault" takes its place, and keeps the summary as its chapter's
+one summary, in the book's `Summaries`, in place of the last one whatever its type (see Obsidian
+vault). Keeping a summary in the library,
 where `reindex-all --regenerate-summaries` finds it, is `summarize --save`'s.
 
 ## Cloud models
@@ -803,84 +804,127 @@ docker compose exec app book-rag summarize book_001 2 --ensemble --save --vault
 which it adds only when the setting holds a path. A path that doesn't exist stops `make up` with
 Compose's `bind source path does not exist`, and a folder the app can't write to stops the app at
 startup, naming its user: a setting is never ignored. Empty, nothing is mounted, and the tabs offer
-their downloads. `TZ`, such as `America/Sao_Paulo`, sets the zone of the dates in the notes' names
-and properties; empty is UTC, and logs and the catalog stay in UTC. Setting or changing either takes
+their downloads. `TZ`, such as `America/Sao_Paulo`, sets the zone of the dates the notes carry;
+empty is UTC, and logs and the catalog stay in UTC. Setting or changing either takes
 `make up`, which recreates the app container and empties the library (see Running); the vault is
 never emptied. `make doctor` has a `vault` row, saying where it is and its zone, or that it isn't
 set.
 
-**The layout.** Each book has a folder, named after its title, holding a book note, a folder for
-each chapter, numbered so that they sort in order, and a `Questions` folder:
+**The layout.** Each book has a folder, named after its title, holding its card, its questions file
+and its summaries, one per chapter. Questions about several books, or about the whole library
+without a single book in their sources, go to a questions file at the vault's top:
 
 ```text
 <vault>/
-├── Questions/                                      # answers citing several books
+├── Questions and answers.md                        # questions about several books, or none
 └── A era das revoluções/
-    ├── A era das revoluções.md                     # the book note
-    ├── Questions/                                  # answers citing several of its chapters
-    ├── 01 Front matter/
-    │   └── 01 Front matter.md                      # the chapter note
-    └── 02 A revolução dupla/
-        ├── 02 A revolução dupla.md
-        ├── 02 A revolução dupla - standard summary.md
-        └── 2026-12-11 2201 What is the dual revolution.md
+    ├── A era das revoluções.md                     # the book's card
+    ├── Questions and answers.md                    # every question saved about the book
+    └── Summaries/
+        ├── 01 Front matter.md
+        └── 02 A revolução dupla.md                 # one summary per chapter
 ```
 
-A book's first save makes its folder and every chapter's, with their notes. A later save makes again
-whatever of them is missing, and never changes a note that is there. A name drops what a file
-system or an Obsidian link refuses, `/ \ : * ? " < > | # ^ [ ] %`, and stops at 100 characters.
+A book's first save makes its folder and its card, and nothing else: `Summaries` comes with its
+first summary, its questions file with its first answer. No name carries a date. A name drops what a
+file system or an Obsidian link refuses, `/ \ : * ? " < > | # ^ [ ] %`, and stops at 100 characters;
+a summary's starts with the chapter's number, padded so that the notes sort in the book's order.
 
 **The notes.** Each note the app writes has a `book-rag` property saying which kind it is: `book`,
-`chapter`, `summary` or `answer`. A book note holds the title, the author, the language and the
-checksum, and links to each chapter note; a chapter note holds its number and title, and links back
-to its book. A summary note holds exactly what "Download the summary" would have, under properties
-linking its book and its chapter, with its type, the language asked for, the models that wrote it
-(an ensemble's members it drew on, and its synthesizer), when it was saved, and how many statements
-were looked up and left uncited. An answer note holds what "Download the answer" would have, under
-the question, links to each book and chapter it cites, the models, the language asked for, when it
-was saved, and whether it is an abstention. Links are paths from the vault's root, so two books'
-"01 Introduction" never mix.
+`summary` or `questions`. A book's card holds its title, author, language and checksum, and a
+heading. It lists no chapters, and the app never changes it, so it is the place for your own
+writing about the book. A summary note holds exactly what "Download the summary" would have, under
+properties linking its book's card, with the chapter's number and title, the summary's type, the
+language asked for, the models that wrote it (an ensemble's members it drew on, and its
+synthesizer), when it was saved, and how many statements were looked up and left uncited. A
+questions file has a property linking its book's card, which the vault's lacks, opens with a line
+saying whose questions it holds, and then holds one entry per saved answer, oldest first. Links are
+paths from the vault's root, so two books' `Questions and answers` never mix.
 
-**Filing an answer.** The first rule that applies decides where it goes:
+**An entry.** Each saved answer is added at the end of its questions file: the question as a `##`
+heading, so that Obsidian's outline lists every question; a line saying what it was asked of; the
+answer as "Download the answer" holds it, its own headings moved two levels down; its sources; any
+number it cites that no passage has; and, after a rule, the note naming the model, or the
+ensemble's synthesizer and members, followed by the date and time it was saved:
 
-1. The question named one book and one of its chapters: that chapter's folder.
-2. Every citation is in one chapter: that chapter's folder.
-3. Every citation is in one book: that book's `Questions`.
-4. The citations are in several books: the vault's `Questions`.
-5. Nothing is cited, as in an abstention: the book's `Questions` when the question named one book,
-   otherwise the vault's.
+```markdown
+## What is the dual revolution?
+
+Asked of [[A era das revoluções/Summaries/02 A revolução dupla|chapter 2, A revolução dupla]], in Portuguese.
+
+A revolução dupla é … [1].
+
+### Sources
+
+- [1] A era das revoluções › 2. A revolução dupla › …
+
+---
+
+Written by `gpt-oss:20b`, a local model. Saved on 2026-12-11 at 22:01.
+```
+
+The `Asked of` line names a chapter, linked to its summary when the vault holds one, or several,
+each so; `the whole book`; the books asked of, each linked to its card, after the chapters picked;
+or `the whole library`. It ends with the language asked for, when one was. An entry's models,
+language and abstention are in its text, not in properties.
+
+**Filing an answer.** The first rule that applies decides which questions file takes it:
+
+1. It was asked of one book, or of chapters of one book: that book's.
+2. It was asked of two or more books: the vault's, even when the answer cites only one of them.
+3. It was asked of the whole library, and every citation is in one book: that book's.
+4. It was asked of the whole library, and cites several books or none, as an abstention does: the
+   vault's.
 
 The books and the chapter are those chosen when "Ask" was clicked, kept with the answer: changing
-the dropdowns before saving changes nothing. Each answer is a new note, named by the minute it was
-saved and the question's first words; a second one in the same minute gets ` (2)`.
+the dropdowns before saving changes nothing. A save makes the card of the book whose file takes the
+answer, and of each book its entry links, where missing; a whole-library answer filed in the
+vault's file makes none. The same question saved twice makes two entries.
 
-**Replacing a summary.** A summary replaces the summary note of its type in its chapter's folder,
-whatever its language or model, even after you renamed it: the app finds it by its `summary-type`
-property. The replacement takes your edits to that note with it, so write your own thoughts in the
-chapter note, or in a note of your own, which the app never changes. Every other note stays byte
-for byte as it was.
+**Adding an answer.** Everything a questions file held stays byte for byte, your own writing
+included, wherever it is in the file. The app reads the file, writes it whole, with the entry at its
+end, into a hidden temporary file, checks that the file hasn't changed meanwhile, and only then puts
+the new one in its place; a file that keeps changing refuses the save. Obsidian saves an open note
+about two seconds after you stop typing, and merges a change made on disk into the note you are
+editing, not always well: don't type in a questions file while an answer is being saved to it.
+Saves wait for each other, from the tabs and the commands alike, through a lock on the vault's
+folder, which writes no file.
 
-**Finding a book again.** A book's folder is found by the checksum in its book note, wherever you
-moved it in the vault and whatever you renamed it to. So a book removed and added again, or a
-library emptied by `make up` and rebuilt from the same files, keeps its folder and its notes. A
-chapter's folder is found by the number in its chapter note. Folders whose name starts with a dot,
-such as `.obsidian` and `.trash`, are skipped. Two books with the same title get two folders, the
-second with ` (2)`, and so does a book titled `Questions`, which would otherwise take the vault's.
+**Replacing a summary.** A chapter has one summary note. A newer summary of the chapter replaces it,
+whatever its type, language or model, even after you renamed it or moved it elsewhere in the
+book's folder: the app finds it by its `chapter` property. The replacement takes your edits to that
+note with it, so write your own thoughts in the book's card, or in a note of your own, which the app
+never changes. Every other note stays byte for byte as it was.
 
-**What it never does.** The app deletes nothing in the vault, and the only note it overwrites is a
-summary note, by a newer summary of the same chapter and type. A note is written whole or not at
-all, through a hidden temporary file in its folder, `.book-rag-….tmp`, renamed into place: a crash,
-a full disk or a refused permission leaves the old note or none, never part of one. Nothing in the
-library reads the vault, and a save writes nothing into the library: removing or replacing a book,
-`reindex-all`, `reset-index` and `reset-everything` leave the vault as it is. No HTTP endpoint saves
-to it: a script saves through `--vault`, which says where the note went on standard error.
+**Finding a book again.** A book's folder is found by the checksum in its card, wherever you moved
+it in the vault and whatever you renamed it to. So a book removed and added again, or a library
+emptied by `make up` and rebuilt from the same files, keeps its folder, its summaries and its
+questions file. A note belongs to the nearest folder above it that holds a card: inside a book's
+folder, a summary is found by its chapter's number, and the questions file by its `book-rag`
+property, wherever you moved or renamed them. A questions file moved out of every book's folder is
+the vault's, and one you deleted is started again at the next answer filed there. Folders whose name
+starts with a dot, such as `.obsidian` and `.trash`, are skipped. Two books with the same title get
+two folders, the second with ` (2)`.
+
+**What it never does.** The app deletes nothing in the vault, and changes a file there in two ways
+only: a summary note replaced by a newer summary of its chapter, and an entry added at the end of a
+questions file. A note is written whole or not at all, through a hidden temporary file in its
+folder, `.book-rag-….tmp`, renamed into place: a crash, a full disk or a refused permission leaves
+the old note or the new one, never part of one, and a questions file with the new entry whole, or
+without it. Nothing in the library reads the vault, and a save writes nothing into the library:
+removing or replacing a book, `reindex-all`, `reset-index` and `reset-everything` leave the vault
+as it is. No HTTP endpoint saves to it: a script saves through `--vault`, which says on standard
+error where the summary or the entry went.
 
 **Refusals.** A save writes nothing, and says why, when:
 
 - its book is no longer in the library: removed, or added again under a new ID since the answer was
   made. Ask again once it's back.
-- the vault holds two book notes with the book's checksum, or two summaries of the type in the
-  chapter, or two notes of the chapter: the message names both, so that you keep one.
+- the vault holds two cards with the book's checksum, two summaries of the chapter in the book's
+  folder, or two questions files where the answer goes: the message names both, so that you keep
+  one.
+- the questions file kept changing while the answer was added, as it does while you type in it in
+  Obsidian: save again once Obsidian has saved it.
 - no model wrote the answer or the summary: nothing was retrieved, every member of an ensemble found
   nothing, or its synthesizer failed. The tab's button stays disabled, and `--vault` ends with
   `Nothing was saved to the vault`, and status 1.

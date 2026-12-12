@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import shutil
+import threading
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
@@ -25,16 +26,18 @@ from app.services.vault_service import (
     NO_ANSWER,
     NO_SUMMARY,
     NOT_SET,
-    Place,
+    QUESTIONS_FILE,
+    VAULT_QUESTIONS,
     VaultService,
-    answer_name,
-    chapter_name,
+    book_card,
     file_answer,
     frontmatter,
+    nest_headings,
     note_name,
+    notes_of,
     summary_name,
 )
-from app.storage.vault import HEAD_LIMIT, VaultFolder, read_properties
+from app.storage.vault import HEAD_LIMIT, VaultFolder, VaultNote, read_properties
 from tests.fakes import FakeLLM
 from tests.library import Library, other_text, upload
 
@@ -95,26 +98,6 @@ def test_whatever_the_text_its_name_is_a_single_path_part(text):
     assert PurePosixPath(name).parts == (name,) and name not in (".", "..") and "/" not in name and "\\" not in name
 
 
-def test_a_chapters_name_is_its_padded_number_and_its_title():
-    assert chapter_name(2, "The dual revolution", 2) == "02 The dual revolution"
-    assert chapter_name(7, "Seven", 3) == "007 Seven"
-    assert chapter_name(3, None, 2) == "03"
-    assert chapter_name(4, "///", 2) == "04"
-
-
-def test_a_summarys_name_is_its_chapter_and_its_type_even_when_the_chapter_is_long():
-    assert summary_name("02 Two", "standard") == "02 Two - standard summary"
-    long = summary_name("02 " + "word " * 30, "standard")
-    assert long.endswith(" - standard summary") and len(long) <= NAME_ROOM
-
-
-def test_an_answers_name_is_the_minute_it_was_saved_and_the_questions_first_words():
-    question = "What is the  dual revolution, and who named it first? Really"
-
-    assert answer_name(SAVED, question) == "2026-12-11 2214 What is the dual revolution, and who named"
-    assert answer_name(SAVED, "??? ###") == "2026-12-11 2214 Question"
-
-
 def test_properties_read_back_as_written_with_links_quoted_and_the_date_as_obsidian_writes_it():
     properties = {
         "book-rag": "answer",
@@ -140,6 +123,105 @@ def test_control_characters_and_line_separators_leave_a_property_as_spaces():
     assert yaml.safe_load(text.strip("-\n")) == {"question": "a b c d"}
 
 
+# The new layout's names, card, ownership and headings (contracts/vault.md; research.md R4, R13).
+
+
+def test_a_summary_notes_name_is_its_chapters_padded_number_and_title():
+    assert summary_name(2, "The dual revolution", 2) == "02 The dual revolution"
+    assert summary_name(7, "Seven", 3) == "007 Seven"
+    assert summary_name(3, None, 2) == "03"
+    assert summary_name(4, "///", 2) == "04"
+
+
+@pytest.mark.parametrize(
+    "title", ['a/b\\c:d*e?f"g<h>i|j#k^l[m]n%o', "..", "../../etc/passwd", "word " * 60, "語" * 120]
+)
+def test_a_summary_notes_name_from_a_hostile_title_is_one_path_part_every_file_system_takes(title):
+    name = summary_name(12, title, 2)
+
+    assert name.startswith("12") and PurePosixPath(name).parts == (name,) and "/" not in name
+    assert len(f"{name} (99).md") <= 100 and len(f"{name} (99).md".encode()) <= 255
+
+
+def test_no_name_the_new_layout_gives_holds_a_date():
+    names = [QUESTIONS_FILE, summary_name(1, "One", 2), note_name("A book", "Untitled")]
+
+    assert QUESTIONS_FILE == "Questions and answers"
+    assert not any(re.search(r"\d{4}-\d{2}-\d{2}|\d{4}", name) for name in names)
+
+
+def catalog_book(library, book, **changes):
+    return dataclasses.replace(library.catalog.get(book.book_id), **changes)
+
+
+def test_a_book_card_holds_the_books_facts_and_no_chapter_list(library, book):
+    text = book_card(catalog_book(library, book, author="Eric Hobsbawm"))
+
+    head, body = text.split("\n---\n", 1)
+    assert yaml.safe_load(head.strip("-\n")) == {
+        "book-rag": "book",
+        "title": "one",
+        "author": "Eric Hobsbawm",
+        "language": "en",
+        "checksum": book.checksum,
+    }
+    assert body == "# one\n\nBy Eric Hobsbawm.\n"
+
+
+def test_a_book_card_without_an_author_leaves_the_author_out(library, book):
+    text = book_card(catalog_book(library, book, author=""))
+
+    assert "author" not in text and text.endswith("---\n# one\n")
+
+
+def vault_note(path, kind, **properties):
+    return VaultNote(PurePosixPath(path), {"book-rag": kind, **properties})
+
+
+def test_a_note_belongs_to_the_nearest_folder_above_it_holding_a_card():
+    notes = [
+        vault_note("A/A.md", "book"),
+        vault_note("A/Summaries/01 One.md", "summary"),
+        vault_note("A/Somewhere/deeper/02 Two.md", "summary"),
+        vault_note("A/Inner/Inner.md", "book"),
+        vault_note("A/Inner/Summaries/01 One.md", "summary"),
+        vault_note("Questions and answers.md", "questions"),
+        vault_note("Elsewhere/Questions and answers.md", "questions"),
+        vault_note("A/Questions and answers.md", "questions"),
+    ]
+
+    assert [note.path.as_posix() for note in notes_of(notes, PurePosixPath("A"), "summary")] == [
+        "A/Summaries/01 One.md",
+        "A/Somewhere/deeper/02 Two.md",
+    ]
+    assert [note.path.as_posix() for note in notes_of(notes, PurePosixPath("A/Inner"), "summary")] == [
+        "A/Inner/Summaries/01 One.md"
+    ]
+    assert [note.path.as_posix() for note in notes_of(notes, None, "questions")] == [
+        "Questions and answers.md",
+        "Elsewhere/Questions and answers.md",
+    ]
+    assert [note.path.as_posix() for note in notes_of(notes, PurePosixPath("A"), "questions")] == [
+        "A/Questions and answers.md"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("text", "nested"),
+    [
+        ("# Title\nText.\n## Part\n", "### Title\nText.\n#### Part\n"),
+        ("##### Five\n###### Six\n", "###### Five\n###### Six\n"),
+        ("#tag and #another\n#\tTabbed\n", "#tag and #another\n###\tTabbed\n"),
+        ("Before\n```python\n# a comment\n```\n# After\n", "Before\n```python\n# a comment\n```\n### After\n"),
+        ("~~~\n# kept\n~~~\n", "~~~\n# kept\n~~~\n"),
+        ("   # Indented heading\n    # code\n", "   ### Indented heading\n    # code\n"),
+        ("No heading [1].", "No heading [1]."),
+    ],
+)
+def test_an_answers_headings_move_two_levels_down_outside_code(text, nested):
+    assert nest_headings(text) == nested
+
+
 # Filing an answer (data-model.md, Filing an answer; FR-014).
 
 
@@ -148,26 +230,27 @@ def cite(number, book_id="b1", chapter=1):
 
 
 @pytest.mark.parametrize(
-    ("filters", "citations", "place"),
+    ("filters", "citations", "owner"),
     [
-        # 1: one book and one chapter asked, whatever is cited.
-        (RetrievalFilters(("b1",), (3,)), [cite(1, "b1", 1), cite(2, "b1", 2)], Place("b1", 3)),
-        (RetrievalFilters(("b1",), (3,)), [], Place("b1", 3)),
-        # 2: the citations point to one chapter.
-        (RetrievalFilters(), [cite(1, "b1", 2), cite(2, "b1", 2)], Place("b1", 2)),
-        (RetrievalFilters(("b1",), (1, 2)), [cite(1, "b1", 2)], Place("b1", 2)),
-        # 3: to one book.
-        (RetrievalFilters(), [cite(1, "b1", 1), cite(2, "b1", 2)], Place("b1")),
-        # 4: to several books.
-        (RetrievalFilters(("b1", "b2")), [cite(1, "b1", 1), cite(2, "b2", 1)], Place()),
-        # 5: nothing cited.
-        (RetrievalFilters(("b1",)), [], Place("b1")),
-        (RetrievalFilters(("b1", "b2")), [], Place()),
-        (RetrievalFilters(), [], Place()),
+        # 1: one book asked, whatever its chapters and whatever is cited.
+        (RetrievalFilters(("b1",)), [cite(1, "b2", 1)], "b1"),
+        (RetrievalFilters(("b1",), (3,)), [cite(1, "b1", 1), cite(2, "b1", 2)], "b1"),
+        (RetrievalFilters(("b1",), (1, 2)), [], "b1"),
+        (RetrievalFilters(("b1", "b1")), [], "b1"),
+        # 2: several books asked: the vault's, even when the answer cites one of them.
+        (RetrievalFilters(("b1", "b2")), [cite(1, "b1", 1)], None),
+        (RetrievalFilters(("b1", "b2")), [cite(1, "b1", 1), cite(2, "b2", 1)], None),
+        (RetrievalFilters(("b1", "b2"), (2,)), [], None),
+        # 3: the whole library, its citations in one book, whatever their chapters.
+        (RetrievalFilters(), [cite(1, "b1", 1), cite(2, "b1", 2)], "b1"),
+        (RetrievalFilters((), (2,)), [cite(1, "b1", 2)], "b1"),
+        # 4: the whole library, citing several books or none.
+        (RetrievalFilters(), [cite(1, "b1", 1), cite(2, "b2", 1)], None),
+        (RetrievalFilters(), [], None),
     ],
 )
-def test_an_answer_is_filed_by_the_first_rule_that_applies(filters, citations, place):
-    assert file_answer(filters, citations) == place
+def test_an_answer_is_filed_by_the_first_rule_that_applies(filters, citations, owner):
+    assert file_answer(filters, citations) == owner
 
 
 # Saving, over a real library with fake models.
@@ -185,9 +268,9 @@ def root(tmp_path) -> Path:
     return root
 
 
-def service_over(library, root, clock=lambda: SAVED):
+def service_over(library, root, clock=lambda: SAVED, replies=("An answer about the dog [1].",)):
     questions = QuestionAnsweringService(
-        library.settings, library.retrieval, ModelChoices.local_only(FakeLLM(["An answer about the dog [1]."]))
+        library.settings, library.retrieval, ModelChoices.local_only(FakeLLM(list(replies)))
     )
     return VaultService(
         VaultFolder(root),
@@ -234,37 +317,38 @@ def note(root: Path, path: str) -> tuple[dict, str]:
     return read_properties(root / path), body
 
 
-def skeleton(title="one"):
-    return {
-        f"{title}/{title}.md",
-        f"{title}/01 One/01 One.md",
-        f"{title}/02 Two/02 Two.md",
-    }
-
-
 def test_without_a_vault_every_save_is_refused_saying_how_to_set_it(library, book):
     service = VaultService.off()
 
     assert not service.enabled
-    for save in (lambda: service.require(), lambda: service.save_summary(None)):
+    for save in (
+        lambda: service.require(),
+        lambda: service.save_summary(None),
+        lambda: service.save_answer(None, RetrievalFilters()),
+    ):
         with pytest.raises(VaultError) as raised:
             save()
         assert str(raised.value) == NOT_SET == "The vault isn't set: set OBSIDIAN_VAULT in .env and run make up."
 
 
-def test_the_first_save_of_a_summary_makes_the_books_folder_its_notes_and_the_summary(library, vault, root, book):
+SUMMARY = "one/Summaries/01 One.md"
+
+
+def test_the_first_save_of_a_summary_makes_the_books_folder_its_card_and_the_summary_and_nothing_else(
+    library, vault, root, book
+):
     summary = library.summarizer.summarize(book.book_id, 1, "brief")
 
     saved = vault.save_summary(summary)
 
-    path = "one/01 One/01 One - brief summary.md"
-    assert saved.path == path and not saved.replaced and saved.message == f"Saved to the vault: {path}"
-    assert set(files(root)) == skeleton() | {path}
-    properties, body = note(root, path)
+    assert saved.path == SUMMARY and not saved.replaced and saved.message == f"Saved to the vault: {SUMMARY}"
+    assert set(files(root)) == {"one/one.md", SUMMARY}
+    properties, body = note(root, SUMMARY)
     assert properties == {
         "book-rag": "summary",
         "book": "[[one/one|one]]",
-        "chapter": "[[one/01 One/01 One|1. One]]",
+        "chapter": 1,
+        "chapter-title": "One",
         "summary-type": "brief",
         "models": ["fake-llm"],
         "saved": SAVED,
@@ -272,87 +356,94 @@ def test_the_first_save_of_a_summary_makes_the_books_folder_its_notes_and_the_su
         "uncited": summary.statements_without_source,
     }
     assert body == library.summarizer.summary_file(summary).text
+    assert (root / "one" / "one.md").read_text(encoding="utf-8") == book_card(library.catalog.get(book.book_id))
 
 
-def test_the_book_and_chapter_notes_carry_their_properties_and_link_each_other(library, vault, root, book):
+def test_a_summary_replaces_its_chapters_whatever_its_type_and_leaves_every_other_file_as_it_was(
+    library, vault, root, book
+):
     vault.save_summary(library.summarizer.summarize(book.book_id, 1, "brief"))
-
-    book_properties, book_body = note(root, "one/one.md")
-    assert book_properties == {"book-rag": "book", "title": "one", "language": "en", "checksum": book.checksum}
-    assert book_body == "# one\n\n## Chapters\n\n- [[one/01 One/01 One|1. One]]\n- [[one/02 Two/02 Two|2. Two]]\n"
-    chapter_properties, chapter_body = note(root, "one/02 Two/02 Two.md")
-    assert chapter_properties == {"book-rag": "chapter", "book": "[[one/one|one]]", "number": 2, "title": "Two"}
-    assert chapter_body == "# 2. Two\n\nA chapter of [[one/one|one]].\n"
-
-
-def test_every_link_points_to_a_note_the_app_wrote(library, vault, root, book):
-    vault.save_summary(library.summarizer.summarize(book.book_id, 1, "brief"))
-    vault.save_answer(library_answer(library, vault), RetrievalFilters())
-
-    for path in root.rglob("*.md"):
-        for target in re.findall(r"\[\[([^|\]]+)", path.read_text(encoding="utf-8")):
-            assert (root / f"{target}.md").is_file(), (path, target)
-
-
-def test_a_summary_replaces_only_the_note_of_its_type_and_leaves_every_other_note_as_it_was(library, vault, root, book):
-    vault.save_summary(library.summarizer.summarize(book.book_id, 1, "brief"))
-    vault.save_summary(library.summarizer.summarize(book.book_id, 1, "standard"))
-    chapter = root / "one" / "01 One" / "01 One.md"
-    chapter.write_text(chapter.read_text(encoding="utf-8") + "\nMy own thoughts.\n", encoding="utf-8")
-    (root / "one" / "01 One" / "Mine.md").write_text("my note\n", encoding="utf-8")
+    vault.save_summary(library.summarizer.summarize(book.book_id, 2, "brief"))
+    card = root / "one" / "one.md"
+    card.write_text(card.read_text(encoding="utf-8") + "\nMy own thoughts.\n", encoding="utf-8")
+    (root / "one" / "Mine.md").write_text("my note\n", encoding="utf-8")
     before = files(root)
     library.llm.replies = ["## Again\nA second summary with enough words to look up."]
 
     saved = vault.save_summary(library.summarizer.summarize(book.book_id, 1, "standard", language="pt"))
 
-    path = "one/01 One/01 One - standard summary.md"
-    assert saved.replaced and saved.message == f"Replaced the standard summary in the vault: {path}"
+    assert saved.replaced and saved.message == f"Replaced chapter 1's summary in the vault: {SUMMARY}"
     after = files(root)
-    assert set(after) == set(before) and after[path] != before[path]
-    assert {name: digest for name, digest in after.items() if name != path} == {
-        name: digest for name, digest in before.items() if name != path
+    assert set(after) == set(before) and after[SUMMARY] != before[SUMMARY]
+    assert {name: digest for name, digest in after.items() if name != SUMMARY} == {
+        name: digest for name, digest in before.items() if name != SUMMARY
     }
-    properties, body = note(root, path)
-    assert properties["language"] == "pt" and "A second summary" in body
+    properties, body = note(root, SUMMARY)
+    assert properties["summary-type"] == "standard" and properties["language"] == "pt"
+    assert "A second summary" in body
 
 
-def test_a_summary_note_the_owner_renamed_is_still_the_one_replaced(library, vault, root, book):
-    vault.save_summary(library.summarizer.summarize(book.book_id, 1, "brief"))
-    folder = root / "one" / "01 One"
-    (folder / "01 One - brief summary.md").rename(folder / "What the chapter says.md")
+def test_a_summary_the_owner_renamed_or_moved_in_its_books_folder_is_still_the_one_replaced(library, vault, root, book):
+    save_brief(library, vault, book)
+    (root / SUMMARY).rename(root / "one" / "Summaries" / "What chapter one says.md")
 
-    saved = vault.save_summary(library.summarizer.summarize(book.book_id, 1, "brief"))
+    saved = save_brief(library, vault, book)
 
-    assert saved.replaced and saved.path == "one/01 One/What the chapter says.md"
-    assert sorted(path.name for path in folder.iterdir()) == ["01 One.md", "What the chapter says.md"]
+    assert saved.replaced and saved.path == "one/Summaries/What chapter one says.md"
+    (root / "one" / "Reading").mkdir()
+    (root / saved.path).rename(root / "one" / "Reading" / "Chapter one.md")
+
+    saved = save_brief(library, vault, book)
+
+    assert saved.replaced and saved.path == "one/Reading/Chapter one.md"
+    assert set(files(root)) == {"one/one.md", "one/Reading/Chapter one.md"}
+
+
+def test_a_summary_moved_into_another_books_folder_is_that_books_no_longer(library, vault, root, book, tmp_path):
+    second = add(library, tmp_path, "two.md")
+    save_brief(library, vault, book)
+    save_brief(library, vault, second, 2)
+    (root / SUMMARY).rename(root / "two" / "Summaries" / "From one.md")
+    moved = files(root)["two/Summaries/From one.md"]
+
+    saved = save_brief(library, vault, book)
+
+    assert saved.path == SUMMARY and not saved.replaced
+    assert files(root)["two/Summaries/From one.md"] == moved
 
 
 def test_a_note_of_the_owners_with_the_summarys_name_is_never_replaced(library, vault, root, book):
-    vault.save_summary(library.summarizer.summarize(book.book_id, 2, "brief"))
-    mine = root / "one" / "01 One" / "01 One - brief summary.md"
-    mine.parent.mkdir(exist_ok=True)
+    save_brief(library, vault, book, 2)
+    mine = root / SUMMARY
     mine.write_text("my own note\n", encoding="utf-8")
 
-    saved = vault.save_summary(library.summarizer.summarize(book.book_id, 1, "brief"))
+    saved = save_brief(library, vault, book)
 
-    assert saved.path == "one/01 One/01 One - brief summary (2).md" and not saved.replaced
+    assert saved.path == "one/Summaries/01 One (2).md" and not saved.replaced
     assert mine.read_text(encoding="utf-8") == "my own note\n"
 
 
-def test_two_summaries_of_one_type_refuse_the_save_naming_both_and_writing_nothing(library, vault, root, book):
+def test_two_summaries_of_one_chapter_refuse_the_save_naming_both_and_writing_nothing(library, vault, root, book):
     vault.save_summary(library.summarizer.summarize(book.book_id, 1, "brief"))
-    folder = root / "one" / "01 One"
-    shutil.copy(folder / "01 One - brief summary.md", folder / "Copy.md")
+    shutil.copy(root / SUMMARY, root / "one" / "Summaries" / "Copy.md")
     before = files(root)
 
     with pytest.raises(VaultError) as raised:
-        vault.save_summary(library.summarizer.summarize(book.book_id, 1, "brief"))
+        vault.save_summary(library.summarizer.summarize(book.book_id, 1, "standard"))
 
     assert str(raised.value) == (
-        "Two brief summaries of chapter 1 are in the vault: one/01 One/01 One - brief summary.md and "
-        "one/01 One/Copy.md. Keep one, and save again."
+        f"Two summaries of chapter 1 of one are in the vault: {SUMMARY} and one/Summaries/Copy.md. "
+        "Keep one, and save again."
     )
     assert files(root) == before
+
+
+def test_a_summaries_folder_the_owner_deleted_is_made_again(library, vault, root, book):
+    save_brief(library, vault, book)
+    shutil.rmtree(root / "one" / "Summaries")
+
+    assert save_brief(library, vault, book, 2).path == "one/Summaries/02 Two.md"
+    assert set(files(root)) == {"one/one.md", "one/Summaries/02 Two.md"}
 
 
 def test_a_summary_of_a_book_no_longer_in_the_library_is_refused_writing_nothing(library, vault, root, book):
@@ -398,7 +489,7 @@ def test_an_ensembles_summary_names_the_members_it_drew_on_and_its_synthesizer(l
 
     vault.save_summary(summary)
 
-    properties, body = note(root, "one/01 One/01 One - brief summary.md")
+    properties, body = note(root, SUMMARY)
     assert properties["models"] == ["claude-x", "gemini-z"] and properties["synthesizer"] == "claude-x"
     assert (
         body == EnsembleSummarizer(library.settings, library.summarizer, PanelChoices.off()).summary_file(summary).text
@@ -410,7 +501,7 @@ def test_an_ensembles_summary_written_by_the_local_model_alone_names_it_without_
 ):
     vault.save_summary(ensemble_summary(library, book, EnsembleOutcome.LOCAL_ALONE))
 
-    properties, _ = note(root, "one/01 One/01 One - brief summary.md")
+    properties, _ = note(root, SUMMARY)
     assert properties["models"] == ["fake-llm"] and "synthesizer" not in properties
 
 
@@ -421,134 +512,347 @@ def test_an_ensembles_summary_whose_synthesizer_failed_is_refused(library, vault
     assert str(raised.value) == NO_SUMMARY and files(root) == {}
 
 
-# Answers.
+# Answers (US2: data-model.md, Entry; contracts/vault.md, The text of a questions file).
+
+
+QUESTIONS = "one/Questions and answers.md"
+LIBRARY_QUESTIONS = "Questions and answers.md"
 
 
 def library_answer(library, vault, question="What does the fox do?"):
     return vault._questions.answer(question, RetrievalFilters())
 
 
+def ask(vault, filters=None, question="Where is the dog?"):
+    return vault._questions.answer(question, filters or RetrievalFilters())
+
+
 def chapter_citation(number, book, chapter, title):
     return Citation(number, f"c{number}", book.book_id, book.title, chapter, title, None, "...")
 
 
-def test_an_answer_becomes_a_new_note_with_its_properties_and_the_downloads_text(library, vault, root, book):
-    answer = library_answer(library, vault)
-    answer = dataclasses.replace(answer, citations=(chapter_citation(1, book, 2, "Two"),))
+def entries(root, path):
+    """A questions file's entries, as text: what follows each question's heading."""
+    return re.split(r"^## ", (root / path).read_text(encoding="utf-8"), flags=re.MULTILINE)[1:]
 
-    saved = vault.save_answer(answer, RetrievalFilters(), language="pt")
 
-    path = "one/02 Two/2026-12-11 2214 What does the fox do.md"
-    assert saved == dataclasses.replace(saved, path=path, replaced=False, message=f"Saved to the vault: {path}")
-    properties, body = note(root, path)
-    assert properties == {
-        "book-rag": "answer",
-        "question": "What does the fox do?",
-        "books": ["[[one/one|one]]"],
-        "chapters": ["[[one/02 Two/02 Two|2. Two]]"],
-        "models": ["fake-llm"],
-        "language": "pt",
-        "saved": SAVED,
-        "abstained": False,
+def asked_line(root, path, index=-1):
+    return next(line for line in entries(root, path)[index].splitlines() if line.startswith("Asked of "))
+
+
+def test_the_first_answer_about_a_book_starts_its_questions_file_and_makes_its_card(library, vault, root, book):
+    filters = RetrievalFilters((book.book_id,))
+    answer = ask(vault, filters)
+    parts = vault._questions.answer_parts(answer)
+    assert parts.sources and parts.invented is None
+
+    saved = vault.save_answer(answer, filters)
+
+    assert saved.path == QUESTIONS and not saved.replaced and saved.message == f"Saved to the vault: {QUESTIONS}"
+    assert set(files(root)) == {"one/one.md", QUESTIONS}
+    assert (root / QUESTIONS).read_text(encoding="utf-8") == (
+        '---\nbook-rag: "questions"\nbook: "[[one/one|one]]"\n---\n'
+        "The questions saved about [[one/one|one]], oldest first.\n\n"
+        "## Where is the dog?\n\nAsked of the whole book.\n\n"
+        f"{parts.text}\n\n### Sources\n\n- {parts.sources[0]}\n\n---\n\n"
+        "Written by `fake-llm`, a local model. Saved on 2026-12-11 at 22:14.\n"
+    )
+    assert note(root, QUESTIONS)[0] == {"book-rag": "questions", "book": "[[one/one|one]]"}
+
+
+def test_a_second_answer_follows_the_first_and_every_byte_before_it_stays(library, root, book):
+    filters = RetrievalFilters((book.book_id,))
+    first = service_over(library, root)
+    first.save_answer(ask(first, filters), filters)
+    before = (root / QUESTIONS).read_bytes()
+    later = service_over(library, root, clock=lambda: datetime(2026, 12, 12, 9, 5, 30))
+
+    saved = later.save_answer(ask(later, filters, "What does the fox do?"), filters)
+
+    after = (root / QUESTIONS).read_bytes()
+    assert saved.path == QUESTIONS and after.startswith(before)
+    added = after[len(before) :].decode("utf-8")
+    assert added.startswith("\n## What does the fox do?\n\nAsked of the whole book.\n\n")
+    assert added.endswith("Written by `fake-llm`, a local model. Saved on 2026-12-12 at 09:05.\n")
+    assert set(files(root)) == {"one/one.md", QUESTIONS}
+
+
+def test_the_same_question_saved_twice_makes_two_entries(library, vault, root, book):
+    filters = RetrievalFilters((book.book_id,))
+    answer = ask(vault, filters)
+
+    vault.save_answer(answer, filters)
+    vault.save_answer(answer, filters)
+
+    assert [entry.splitlines()[0] for entry in entries(root, QUESTIONS)] == ["Where is the dog?"] * 2
+
+
+def test_the_owners_text_in_the_middle_and_at_the_end_of_a_questions_file_stays(library, vault, root, book):
+    filters = RetrievalFilters((book.book_id,))
+    vault.save_answer(ask(vault, filters), filters)
+    path = root / QUESTIONS
+    text = path.read_text(encoding="utf-8")
+    edited = text.replace("oldest first.\n", "oldest first.\n\nMy reading plan, in the middle.\n") + "A thought.\n"
+    path.write_text(edited, encoding="utf-8")
+
+    vault.save_answer(ask(vault, filters, "What does the fox do?"), filters)
+
+    after = path.read_text(encoding="utf-8")
+    assert after.startswith(edited) and after[len(edited) :].startswith("\n## What does the fox do?\n")
+
+
+def test_bytes_that_arent_utf8_in_a_long_questions_file_stay(library, vault, root, book):
+    filters = RetrievalFilters((book.book_id,))
+    vault.save_answer(ask(vault, filters), filters)
+    path = root / QUESTIONS
+    held = path.read_bytes() + b"x" * HEAD_LIMIT + b"\nNotas: caf\xe9 \xff\n"
+    path.write_bytes(held)
+
+    vault.save_answer(ask(vault, filters, "What does the fox do?"), filters)
+
+    assert path.read_bytes().startswith(held + b"\n## What does the fox do?\n")
+    assert set(files(root)) == {"one/one.md", QUESTIONS}
+
+
+def test_an_entrys_closing_note_says_which_numbers_point_to_no_passage(library, root, book):
+    vault = service_over(library, root, replies=["The dog [1] and the fox [9]."])
+    filters = RetrievalFilters((book.book_id,))
+
+    vault.save_answer(ask(vault, filters), filters)
+
+    [entry] = entries(root, QUESTIONS)
+    cited = {int(number) for number in re.findall(r"\[(\d+)\]", entry.split("### Sources")[0])}
+    listed = {int(number) for number in re.findall(r"^- \[(\d+)\] ", entry, flags=re.MULTILINE)}
+    assert cited == {1, 9} and listed == {1}
+    assert "\n\n⚠️ The model cited sources that don't exist: 9.\n\n---\n\n" in entry
+
+
+def test_an_answers_own_headings_sit_under_its_question(library, root, book):
+    vault = service_over(library, root, replies=["# Where\n\nThe dog [1].\n\n## Why\n\nIt rests."])
+    filters = RetrievalFilters((book.book_id,))
+
+    vault.save_answer(ask(vault, filters), filters)
+
+    headings = [line for line in (root / QUESTIONS).read_text(encoding="utf-8").splitlines() if line.startswith("#")]
+    assert headings == ["## Where is the dog?", "### Where", "#### Why", "### Sources"]
+
+
+def test_an_abstention_is_saved_as_an_entry_filed_by_what_it_was_asked_of(library, root, book):
+    vault = service_over(library, root, replies=["[NO-EVIDENCE] The source doesn't say."])
+    filters = RetrievalFilters((book.book_id,))
+    answer = ask(vault, filters)
+    assert answer.insufficient_evidence and not answer.citations
+
+    assert vault.save_answer(answer, filters).path == QUESTIONS
+    assert vault.save_answer(answer, RetrievalFilters()).path == LIBRARY_QUESTIONS
+    assert "### Sources" not in (root / QUESTIONS).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("asked", "line"),
+    [
+        (lambda one, two: RetrievalFilters((one,), (1,)), "Asked of [[one/Summaries/01 One|chapter 1, One]]."),
+        (lambda one, two: RetrievalFilters((one,), (2,)), "Asked of chapter 2, Two."),
+        (
+            lambda one, two: RetrievalFilters((one,), (1, 2)),
+            "Asked of [[one/Summaries/01 One|chapter 1, One]] and chapter 2, Two.",
+        ),
+        (lambda one, two: RetrievalFilters((one,), (9,)), "Asked of chapter 9."),
+        (lambda one, two: RetrievalFilters((one,)), "Asked of the whole book."),
+        (lambda one, two: RetrievalFilters((one, two)), "Asked of [[one/one|one]] and [[two/two|two]]."),
+        (
+            lambda one, two: RetrievalFilters((one, two), (2,)),
+            "Asked of chapter 2 of [[one/one|one]] and [[two/two|two]].",
+        ),
+        (
+            lambda one, two: RetrievalFilters((one, two), (1, 2)),
+            "Asked of chapters 1 and 2 of [[one/one|one]] and [[two/two|two]].",
+        ),
+        (lambda one, two: RetrievalFilters(), "Asked of the whole library."),
+        (lambda one, two: RetrievalFilters((), (2,)), "Asked of chapter 2 of the whole library."),
+    ],
+)
+def test_an_entry_says_what_it_was_asked_of(library, vault, root, book, tmp_path, asked, line):
+    second = add(library, tmp_path, "two.md")
+    save_brief(library, vault, book)
+    filters = asked(book.book_id, second.book_id)
+
+    saved = vault.save_answer(ask(vault), filters)
+
+    assert asked_line(root, saved.path) == line
+
+
+def test_an_entry_names_the_language_asked_for(library, vault, root, book):
+    filters = RetrievalFilters((book.book_id,), (2,))
+
+    vault.save_answer(ask(vault, filters), filters, "Portuguese")
+
+    assert asked_line(root, QUESTIONS) == "Asked of chapter 2, Two, in Portuguese."
+
+
+def test_every_link_in_the_vault_leads_to_a_note_the_app_wrote(library, vault, root, book, tmp_path):
+    second = add(library, tmp_path, "two.md")
+    save_brief(library, vault, book)
+    for filters in (
+        RetrievalFilters((book.book_id,), (1, 2)),
+        RetrievalFilters((book.book_id, second.book_id), (1,)),
+        RetrievalFilters((second.book_id,), (1,)),
+    ):
+        vault.save_answer(ask(vault, filters), filters)
+
+    targets = {
+        target
+        for path in root.rglob("*.md")
+        for target in re.findall(r"\[\[([^|\]]+)", path.read_text(encoding="utf-8"))
     }
-    assert body == vault._questions.answer_file(answer).text
-    for number in re.findall(r"\[(\d+)\]", body.split("## Sources")[0]):
-        assert f"- [{number}] " in body
+    assert targets == {"one/one", "two/two", "one/Summaries/01 One"}
+    assert all((root / f"{target}.md").is_file() for target in targets)
 
 
-def test_an_answer_note_says_which_numbers_it_cites_no_passage_has(library, vault, root, book):
-    answer = dataclasses.replace(
-        library_answer(library, vault),
-        text="An answer about the dog [1][6].",
-        citations=(chapter_citation(1, book, 2, "Two"),),
-        invented_citations=(6,),
+def test_cards_are_made_for_the_book_whose_file_takes_the_answer_and_for_the_books_it_links(
+    library, vault, root, book, tmp_path
+):
+    second = add(library, tmp_path, "two.md")
+    answer = ask(vault)
+    others = dataclasses.replace(
+        answer, citations=(chapter_citation(1, book, 1, "One"), chapter_citation(2, second, 1, "two"))
     )
 
-    saved = vault.save_answer(answer, RetrievalFilters())
+    vault.save_answer(others, RetrievalFilters())
+    assert set(files(root)) == {LIBRARY_QUESTIONS}
 
-    _, body = note(root, saved.path)
-    assert body == vault._questions.answer_file(answer).text
-    assert "\n\n⚠️ The model cited sources that don't exist: 6.\n\n---\n\n" in body
+    vault.save_answer(dataclasses.replace(answer, citations=(chapter_citation(1, book, 1, "One"),)), RetrievalFilters())
+    assert set(files(root)) == {LIBRARY_QUESTIONS, "one/one.md", QUESTIONS}
 
-
-def test_answers_are_filed_by_their_filters_and_citations(library, vault, root, book, tmp_path):
-    second = add(library, tmp_path, "two.md")
-    answer = library_answer(library, vault)
-    one, two = chapter_citation(1, book, 1, "One"), chapter_citation(2, book, 2, "Two")
-    other = chapter_citation(3, second, 1, "One")
-    cases = [
-        (RetrievalFilters((book.book_id,), (2,)), (one,), "one/02 Two"),
-        (RetrievalFilters(), (one,), "one/01 One"),
-        (RetrievalFilters(), (one, two), "one/Questions"),
-        (RetrievalFilters(), (one, other), "Questions"),
-        (RetrievalFilters((second.book_id,)), (), "two/Questions"),
-        (RetrievalFilters(), (), "Questions"),
-    ]
-
-    for count, (filters, citations, folder) in enumerate(cases):
-        saved = vault.save_answer(
-            dataclasses.replace(answer, question=f"Question {count}", citations=citations), filters
-        )
-
-        assert saved.path == f"{folder}/2026-12-11 2214 Question {count}.md"
+    vault.save_answer(answer, RetrievalFilters((book.book_id, second.book_id)))
+    assert set(files(root)) == {LIBRARY_QUESTIONS, "one/one.md", QUESTIONS, "two/two.md"}
+    assert (
+        (root / LIBRARY_QUESTIONS)
+        .read_text(encoding="utf-8")
+        .startswith(f'---\nbook-rag: "questions"\n---\n{VAULT_QUESTIONS}\n\n## ')
+    )
+    assert note(root, LIBRARY_QUESTIONS)[0] == {"book-rag": "questions"}
 
 
-def test_an_answer_citing_two_books_makes_both_books_folders(library, vault, root, book, tmp_path):
-    second = add(library, tmp_path, "two.md")
-    answer = library_answer(library, vault)
-    citations = (chapter_citation(1, book, 1, "One"), chapter_citation(2, second, 2, "Two"))
-
-    vault.save_answer(dataclasses.replace(answer, citations=citations), RetrievalFilters())
-
-    assert skeleton("one") | skeleton("two") <= set(files(root))
-    properties, _ = note(root, "Questions/2026-12-11 2214 What does the fox do.md")
-    assert properties["books"] == ["[[one/one|one]]", "[[two/two|two]]"]
-    assert properties["chapters"] == ["[[one/01 One/01 One|1. One]]", "[[two/02 Two/02 Two|2. Two]]"]
-
-
-def test_an_abstention_is_saved_as_one_in_its_books_questions(library, vault, root, book):
-    answer = dataclasses.replace(library_answer(library, vault), citations=(), insufficient_evidence=True)
-
-    saved = vault.save_answer(answer, RetrievalFilters((book.book_id,)))
-
-    properties, _ = note(root, saved.path)
-    assert saved.path.startswith("one/Questions/") and properties["abstained"] is True
-    assert properties["chapters"] == [] and properties["books"] == ["[[one/one|one]]"]
-
-
-def test_two_answers_saved_in_one_minute_get_two_notes(library, vault, root, book):
-    answer = library_answer(library, vault)
-
-    first = vault.save_answer(answer, RetrievalFilters())
-    second = vault.save_answer(answer, RetrievalFilters())
-
-    assert second.path == first.path.removesuffix(".md") + " (2).md"
-    assert (root / first.path).is_file() and (root / second.path).is_file()
-
-
-def test_a_book_titled_questions_never_takes_the_vaults_questions_folder(library, vault, root, tmp_path):
-    book = add(library, tmp_path, "questions.md")
-    answer = library_answer(library, vault)
-    answer = dataclasses.replace(answer, citations=(chapter_citation(1, book, 1, "One"),))
-
-    vault.save_answer(answer, RetrievalFilters())
-    vault.save_answer(dataclasses.replace(answer, citations=()), RetrievalFilters())
-
-    assert {path.split("/")[0] for path in files(root)} == {"questions (2)", "Questions"}
-
-
-def test_an_answer_no_model_wrote_is_refused(library, vault, root, book):
-    answer = dataclasses.replace(library_answer(library, vault), generation=None)
-
-    with pytest.raises(VaultError) as raised:
-        vault.save_answer(answer, RetrievalFilters())
-
-    assert str(raised.value) == NO_ANSWER and files(root) == {}
-
-
-def test_an_ensembles_answer_names_its_members_and_synthesizer_or_is_refused_without_a_final_one(
+def test_a_questions_file_the_owner_renamed_or_moved_in_its_books_folder_still_takes_the_answers(
     library, vault, root, book
 ):
+    filters = RetrievalFilters((book.book_id,))
+    vault.save_answer(ask(vault, filters), filters)
+    (root / "one" / "Reading").mkdir()
+    (root / QUESTIONS).rename(root / "one" / "Reading" / "Asked.md")
+
+    saved = vault.save_answer(ask(vault, filters), filters)
+
+    assert saved.path == "one/Reading/Asked.md" and len(entries(root, saved.path)) == 2
+    assert set(files(root)) == {"one/one.md", "one/Reading/Asked.md"}
+
+
+def test_a_questions_file_the_owner_deleted_is_started_again(library, vault, root, book):
+    filters = RetrievalFilters((book.book_id,))
+    vault.save_answer(ask(vault, filters), filters)
+    (root / QUESTIONS).unlink()
+
+    saved = vault.save_answer(ask(vault, filters), filters)
+
+    assert saved.path == QUESTIONS and len(entries(root, QUESTIONS)) == 1
+
+
+def test_a_questions_file_removed_between_the_scan_and_the_append_is_started_again(
+    library, vault, root, book, monkeypatch
+):
+    filters = RetrievalFilters((book.book_id,))
+    vault.save_answer(ask(vault, filters), filters)
+    real = VaultFolder.scan
+
+    def owner_deletes_it_after(self):
+        notes = real(self)
+        (root / QUESTIONS).unlink()
+        return notes
+
+    monkeypatch.setattr(VaultFolder, "scan", owner_deletes_it_after)
+    saved = vault.save_answer(ask(vault, filters), filters)
+
+    assert saved.path == QUESTIONS and len(entries(root, QUESTIONS)) == 1
+    assert note(root, QUESTIONS)[0]["book-rag"] == "questions"
+
+
+def test_a_note_of_the_owners_with_the_questions_files_name_is_left_alone(library, vault, root, book):
+    save_brief(library, vault, book)
+    (root / QUESTIONS).write_text("my own questions\n", encoding="utf-8")
+    filters = RetrievalFilters((book.book_id,))
+
+    saved = vault.save_answer(ask(vault, filters), filters)
+
+    assert saved.path == "one/Questions and answers (2).md"
+    assert (root / QUESTIONS).read_text(encoding="utf-8") == "my own questions\n"
+
+
+@pytest.mark.parametrize("vaults", [False, True])
+def test_two_questions_files_refuse_the_save_naming_both_and_writing_nothing(library, vault, root, book, vaults):
+    filters = RetrievalFilters() if vaults else RetrievalFilters((book.book_id,))
+    answer = dataclasses.replace(ask(vault, filters), citations=())  # the vault's file, when no book was asked
+    saved = vault.save_answer(answer, filters)
+    copy = PurePosixPath(saved.path).with_name("Copy.md")
+    shutil.copy(root / saved.path, root / copy)
+    before = files(root)
+
+    with pytest.raises(VaultError) as raised:
+        vault.save_answer(answer, filters)
+
+    whose = "the vault" if vaults else "one"
+    first, second = sorted([saved.path, str(copy)])
+    assert str(raised.value) == (
+        f"Two questions files of {whose} are in the vault: {first} and {second}. Keep one, and save again."
+    )
+    assert files(root) == before
+
+
+def test_a_questions_file_that_keeps_changing_refuses_the_save_saying_so(library, vault, root, book, monkeypatch):
+    filters = RetrievalFilters((book.book_id,))
+    vault.save_answer(ask(vault, filters), filters)
+    real = VaultFolder._write_temporary
+
+    def obsidian_saves_meanwhile(self, folder, data, mode=None):
+        temporary = real(self, folder, data, mode)
+        with (root / QUESTIONS).open("a", encoding="utf-8") as file:
+            file.write("typing\n")
+        return temporary
+
+    monkeypatch.setattr(VaultFolder, "_write_temporary", obsidian_saves_meanwhile)
+    with pytest.raises(VaultError) as raised:
+        vault.save_answer(ask(vault, filters), filters)
+
+    assert str(raised.value) == (
+        f"{QUESTIONS} kept changing while the answer was added: save again once it's saved in Obsidian."
+    )
+    assert len(entries(root, QUESTIONS)) == 1
+
+
+def test_two_answers_saved_at_once_both_end_up_in_the_file_each_whole(library, root, book):
+    filters = RetrievalFilters((book.book_id,))
+    ours, theirs = service_over(library, root), service_over(library, root)
+    first, second = ask(ours, filters, "Where is the dog?"), ask(theirs, filters, "What does the fox do?")
+
+    saving_at_once(lambda: ours.save_answer(first, filters), lambda: theirs.save_answer(second, filters))
+
+    texts = entries(root, QUESTIONS)
+    assert sorted(entry.splitlines()[0] for entry in texts) == ["What does the fox do?", "Where is the dog?"]
+    assert all(entry.rstrip().endswith("Saved on 2026-12-11 at 22:14.") for entry in texts)
+    assert set(files(root)) == {"one/one.md", QUESTIONS}
+
+
+def test_no_file_or_folder_a_save_makes_has_a_date_in_its_name(library, vault, root, book, tmp_path):
+    second = add(library, tmp_path, "two.md")
+    save_brief(library, vault, book)
+    for filters in (RetrievalFilters((book.book_id,)), RetrievalFilters((book.book_id, second.book_id))):
+        vault.save_answer(ask(vault, filters), filters)
+
+    names = [path.name for path in root.rglob("*")]
+    assert names and not [name for name in names if re.search(r"\d{4}-\d{2}-\d{2}|\d{4} ?\d{2}", name)]
+
+
+def test_an_ensembles_answer_ends_with_its_note_or_is_refused_without_a_final_one(library, vault, root, book):
     answer = library_answer(library, vault)
     members = (
         MemberAnswer(0, "claude-x", "anthropic", MemberOutcome.ANSWERED, answer, None, 1.0),
@@ -568,17 +872,17 @@ def test_an_ensembles_answer_names_its_members_and_synthesizer_or_is_refused_wit
         2.0,
     )
 
-    saved = vault.save_answer(ensemble, RetrievalFilters())
+    saved = vault.save_answer(ensemble, RetrievalFilters((book.book_id,)))
 
-    properties, body = note(root, saved.path)
-    assert properties["models"] == ["claude-x", "gpt-y"] and properties["synthesizer"] == "gpt-y"
-    assert body == vault._ensemble_answers.answer_file(ensemble).text
+    note_line = vault._ensemble_answers.answer_parts(ensemble).note
+    assert note_line.endswith("from answers by `claude-x` (anthropic) and `gpt-y` (openai).")
+    assert entries(root, saved.path)[-1].endswith(f"---\n\n{note_line} Saved on 2026-12-11 at 22:14.\n")
     failed = dataclasses.replace(ensemble, outcome=EnsembleOutcome.SYNTHESIZER_FAILED, final=None)
     with pytest.raises(VaultError, match=re.escape(NO_ANSWER)):
         vault.save_answer(failed, RetrievalFilters())
 
 
-def test_an_answer_citing_a_book_no_longer_in_the_library_is_refused(library, vault, root, book):
+def test_an_answer_about_a_book_no_longer_in_the_library_is_refused(library, vault, root, book):
     gone = dataclasses.replace(chapter_citation(1, book, 1, "One"), book_id="book_999", book_title="Gone")
     answer = dataclasses.replace(library_answer(library, vault), citations=(gone,))
 
@@ -589,6 +893,15 @@ def test_an_answer_citing_a_book_no_longer_in_the_library_is_refused(library, va
         "Gone is no longer in the library, so its notes can't be filed. Ask again once it's added back."
     )
     assert files(root) == {}
+
+
+def test_an_answer_no_model_wrote_is_refused(library, vault, root, book):
+    answer = dataclasses.replace(library_answer(library, vault), generation=None)
+
+    with pytest.raises(VaultError) as raised:
+        vault.save_answer(answer, RetrievalFilters())
+
+    assert str(raised.value) == NO_ANSWER and files(root) == {}
 
 
 @pytest.mark.skipif(os.getuid() == 0, reason="root writes whatever the mode says")
@@ -614,23 +927,99 @@ def test_a_book_whose_folder_was_renamed_or_moved_is_found_by_its_checksum(libra
     save_brief(library, vault, book)
     (root / "one").rename(root / "My book")
 
-    assert save_brief(library, vault, book, 2).path == "My book/02 Two/02 Two - brief summary.md"
+    assert save_brief(library, vault, book, 2).path == "My book/Summaries/02 Two.md"
 
     (root / "Library").mkdir()
     (root / "My book").rename(root / "Library" / "My book")
 
-    assert save_brief(library, vault, book, 2).path == "Library/My book/02 Two/02 Two - brief summary.md"
+    assert save_brief(library, vault, book, 2).path == "Library/My book/Summaries/02 Two.md"
     assert not (root / "one").exists()
 
 
-def test_a_book_added_again_under_a_new_id_keeps_its_folder(library, vault, root, book, tmp_path):
+def test_a_book_added_again_under_a_new_id_keeps_its_folder_its_summaries_and_its_questions_file(
+    library, vault, root, book, tmp_path
+):
     save_brief(library, vault, book)
+    vault.save_answer(ask(vault, RetrievalFilters((book.book_id,))), RetrievalFilters((book.book_id,)))
     library.books.remove_book(book.book_id, book.book_id)
     again = library.add(tmp_path / "uploads")
     assert again.book_id != book.book_id and again.checksum == book.checksum
 
-    assert save_brief(library, vault, again, 2).path == "one/02 Two/02 Two - brief summary.md"
-    assert {path.split("/")[0] for path in files(root)} == {"one"}
+    filters = RetrievalFilters((again.book_id,))
+    assert save_brief(library, vault, again).replaced
+    assert vault.save_answer(ask(vault, filters), filters).path == QUESTIONS
+    assert set(files(root)) == {"one/one.md", SUMMARY, QUESTIONS} and len(entries(root, QUESTIONS)) == 2
+
+
+def test_a_books_questions_file_moved_to_the_vaults_top_becomes_the_vaults(library, vault, root, book):
+    filters = RetrievalFilters((book.book_id,))
+    vault.save_answer(ask(vault, filters), filters)
+    (root / QUESTIONS).rename(root / "Moved.md")
+    nothing = dataclasses.replace(ask(vault), citations=())
+
+    assert vault.save_answer(nothing, RetrievalFilters()).path == "Moved.md"
+    assert vault.save_answer(ask(vault, filters), filters).path == QUESTIONS
+    (root / LIBRARY_QUESTIONS).write_bytes((root / "Moved.md").read_bytes())
+    before = files(root)
+
+    with pytest.raises(VaultError) as raised:
+        vault.save_answer(nothing, RetrievalFilters())
+
+    assert str(raised.value) == (
+        f"Two questions files of the vault are in the vault: Moved.md and {LIBRARY_QUESTIONS}. Keep one, and save "
+        "again."
+    )
+    assert files(root) == before
+
+
+def test_a_card_the_owner_wrote_in_stays_byte_for_byte_after_later_saves(library, vault, root, book):
+    save_brief(library, vault, book)
+    card = root / "one" / "one.md"
+    card.write_bytes(card.read_bytes() + b"\nWhy I read it: the dual revolution.\n")
+    written = card.read_bytes()
+    filters = RetrievalFilters((book.book_id,))
+
+    save_brief(library, vault, book, 2)
+    vault.save_answer(ask(vault, filters), filters)
+    vault.save_answer(ask(vault), RetrievalFilters((book.book_id, book.book_id)))
+
+    assert card.read_bytes() == written
+
+
+def test_a_vault_of_the_first_layout_still_saves_and_its_old_notes_stay_as_they_were(library, vault, root, book):
+    old = {
+        "one/one.md": frontmatter({"book-rag": "book", "title": "one", "checksum": book.checksum})
+        + "# one\n\n## Chapters\n\n- [[one/01 One/01 One|1. One]]\n",
+        "one/01 One/01 One.md": frontmatter(
+            {"book-rag": "chapter", "book": "[[one/one|one]]", "number": 1, "title": "One"}
+        )
+        + "# 1. One\n",
+        "one/01 One/01 One - brief summary.md": frontmatter(
+            {"book-rag": "summary", "book": "[[one/one|one]]", "chapter": "[[one/01 One/01 One|1. One]]"}
+        )
+        + "# A summary\n",
+        "one/Questions/2026-12-11 2214 Where is the dog.md": frontmatter(
+            {"book-rag": "answer", "question": "Where is the dog?", "books": ["[[one/one|one]]"]}
+        )
+        + "# Where is the dog?\n",
+        "Questions/2026-12-11 2215 What.md": frontmatter({"book-rag": "answer", "question": "What?"}) + "# What?\n",
+    }
+    for path, text in old.items():
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text(text, encoding="utf-8")
+    before = files(root)
+    filters = RetrievalFilters((book.book_id,), (1,))
+
+    summary = save_brief(library, vault, book)
+    answer = vault.save_answer(ask(vault, filters), filters)
+    library_wide = vault.save_answer(dataclasses.replace(ask(vault), citations=()), RetrievalFilters())
+
+    assert (summary.path, summary.replaced) == (SUMMARY, False)
+    assert (answer.path, library_wide.path) == (QUESTIONS, LIBRARY_QUESTIONS)
+    assert note(root, SUMMARY)[0]["book"] == "[[one/one|one]]"
+    after = files(root)
+    assert {path: after[path] for path in before} == before
+    assert set(after) - set(before) == {SUMMARY, QUESTIONS, LIBRARY_QUESTIONS}
 
 
 def lengthen(path: Path, character: str = "ç") -> None:
@@ -642,24 +1031,23 @@ def lengthen(path: Path, character: str = "ç") -> None:
 
 def test_a_summary_note_longer_than_a_scan_reads_is_still_the_one_replaced(library, vault, root, book):
     save_brief(library, vault, book)
-    folder = root / "one" / "01 One"
-    lengthen(folder / "01 One - brief summary.md")
+    lengthen(root / SUMMARY)
 
     saved = save_brief(library, vault, book)
 
-    assert saved.replaced and saved.path == "one/01 One/01 One - brief summary.md"
-    assert sorted(path.name for path in folder.iterdir()) == ["01 One - brief summary.md", "01 One.md"]
+    assert saved.replaced and saved.path == SUMMARY
+    assert set(files(root)) == {"one/one.md", SUMMARY}
 
 
-def test_a_book_note_longer_than_a_scan_reads_keeps_its_folder(library, vault, root, book):
+def test_a_book_card_longer_than_a_scan_reads_keeps_its_folder(library, vault, root, book):
     save_brief(library, vault, book)
     lengthen(root / "one" / "one.md")
 
-    assert save_brief(library, vault, book, 2).path == "one/02 Two/02 Two - brief summary.md"
+    assert save_brief(library, vault, book, 2).path == "one/Summaries/02 Two.md"
     assert {path.split("/")[0] for path in files(root)} == {"one"}
 
 
-def test_a_book_note_in_obsidians_trash_doesnt_count(library, vault, root, book):
+def test_a_book_card_in_obsidians_trash_doesnt_count(library, vault, root, book):
     save_brief(library, vault, book)
     (root / ".trash").mkdir()
     (root / "one").rename(root / ".trash" / "one")
@@ -669,7 +1057,7 @@ def test_a_book_note_in_obsidians_trash_doesnt_count(library, vault, root, book)
     assert (root / "one" / "one.md").is_file()
 
 
-def test_a_deleted_book_note_leads_to_a_new_folder_and_leaves_the_old_one(library, vault, root, book):
+def test_a_deleted_book_card_leads_to_a_new_folder_and_leaves_the_old_one(library, vault, root, book):
     save_brief(library, vault, book)
     (root / "one" / "one.md").unlink()
     before = files(root)
@@ -678,7 +1066,7 @@ def test_a_deleted_book_note_leads_to_a_new_folder_and_leaves_the_old_one(librar
 
     after = files(root)
     assert {name: after[name] for name in before} == before
-    assert skeleton("one (2)") <= set(after) and "one (2)/01 One/01 One - brief summary.md" in after
+    assert set(after) - set(before) == {"one (2)/one (2).md", "one (2)/Summaries/01 One.md"}
 
 
 def test_two_books_with_one_title_get_their_own_folders(library, vault, root, book, tmp_path):
@@ -692,7 +1080,7 @@ def test_two_books_with_one_title_get_their_own_folders(library, vault, root, bo
     assert note(root, "one (2)/one (2).md")[0]["checksum"] == other.checksum
 
 
-def test_two_book_notes_of_one_book_refuse_the_save_naming_both(library, vault, root, book):
+def test_two_book_cards_of_one_book_refuse_the_save_naming_both(library, vault, root, book):
     save_brief(library, vault, book)
     shutil.copytree(root / "one", root / "Copy")
     before = files(root)
@@ -701,105 +1089,55 @@ def test_two_book_notes_of_one_book_refuse_the_save_naming_both(library, vault, 
         save_brief(library, vault, book)
 
     assert str(raised.value) == (
-        "Two book notes in the vault are the same book: Copy/one.md and one/one.md. Keep one, and save again."
+        "Two book cards in the vault are the same book: Copy/one.md and one/one.md. Keep one, and save again."
     )
     assert files(root) == before
 
 
-def test_a_chapter_note_the_owner_deleted_is_made_again_in_its_folder(library, vault, root, book):
-    save_brief(library, vault, book)
-    (root / "one" / "01 One" / "01 One.md").unlink()
+def saving_at_once(*saves):
+    """Run the saves in threads at once, and return what each gave, in order, raising what any raised."""
+    results, errors = [None] * len(saves), []
 
-    save_brief(library, vault, book)
+    def run(index, save):
+        try:
+            results[index] = save()
+        except Exception as error:  # noqa: BLE001 - raised again below, in the test's thread
+            errors.append(error)
 
-    assert note(root, "one/01 One/01 One.md")[0]["number"] == 1
-    assert sorted(path.name for path in (root / "one").iterdir()) == ["01 One", "02 Two", "one.md"]
+    threads = [threading.Thread(target=run, args=(index, save)) for index, save in enumerate(saves)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    if errors:
+        raise errors[0]
+    return results
 
 
-def test_a_chapter_folder_the_owner_renamed_is_found_by_its_notes_number(library, vault, root, book):
-    save_brief(library, vault, book)
-    (root / "one" / "01 One").rename(root / "one" / "Beginning")
-
-    saved = save_brief(library, vault, book)
-
-    assert saved.replaced and saved.path == "one/Beginning/01 One - brief summary.md"
-    assert not (root / "one" / "01 One").exists()
-
-
-def test_a_books_folder_another_process_claims_first_is_found_on_the_scan_that_follows(
-    library, root, book, monkeypatch
-):
+def test_two_saves_of_one_chapter_at_once_wait_for_each_other_and_leave_one_folder_and_one_summary(library, root, book):
     ours, theirs = service_over(library, root), service_over(library, root)
+    first = library.summarizer.summarize(book.book_id, 1, "brief")
+    second = library.summarizer.summarize(book.book_id, 1, "brief")
+
+    saved = saving_at_once(lambda: ours.save_summary(first), lambda: theirs.save_summary(second))
+
+    notes = VaultFolder(root).scan()
+    assert {path.split("/")[0] for path in files(root)} == {"one"}
+    assert [note.properties["book-rag"] for note in notes].count("book") == 1
+    assert [note.properties["book-rag"] for note in notes].count("summary") == 1
+    assert sorted(result.replaced for result in saved) == [False, True]
+
+
+def test_a_folder_the_owner_makes_meanwhile_under_the_books_name_is_left_alone(library, vault, root, book, monkeypatch):
     real = VaultFolder.new_folder
 
-    def claimed_first(self, path):
+    def owner_makes_it_first(self, path):
         monkeypatch.setattr(VaultFolder, "new_folder", real)
-        save_brief(library, theirs, book, 2)
+        (root / path.as_posix()).mkdir()
         return real(self, path)
 
-    monkeypatch.setattr(VaultFolder, "new_folder", claimed_first)
-    saved = save_brief(library, ours, book)
-
-    assert saved.path == "one/01 One/01 One - brief summary.md"
-    assert {path.split("/")[0] for path in files(root)} == {"one"}
-
-
-def test_a_chapter_note_another_process_writes_first_is_found_on_the_scan_that_follows(
-    library, root, book, monkeypatch
-):
-    ours, theirs = service_over(library, root), service_over(library, root)
-    save_brief(library, ours, book)
-    (root / "one" / "02 Two" / "02 Two.md").unlink()
-    real = VaultFolder.create
-
-    def written_first(self, path, text):
-        if path.name == "02 Two.md":
-            monkeypatch.setattr(VaultFolder, "create", real)
-            save_brief(library, theirs, book)
-        return real(self, path, text)
-
-    monkeypatch.setattr(VaultFolder, "create", written_first)
-    save_brief(library, ours, book, 2)
-
-    assert sorted(path.name for path in (root / "one" / "02 Two").iterdir()) == [
-        "02 Two - brief summary.md",
-        "02 Two.md",
-    ]
-
-
-def test_a_summary_another_process_saves_first_is_replaced_on_the_scan_that_follows(library, root, book, monkeypatch):
-    ours, theirs = service_over(library, root), service_over(library, root)
-    save_brief(library, ours, book, 2)
-    library.llm.replies = ["## Ours\nOur summary of the chapter, with enough words to look up."]
-    summary = library.summarizer.summarize(book.book_id, 1, "brief")
-    real = VaultFolder.create
-
-    def saved_first(self, path, text):
-        if path.name == "01 One - brief summary.md":
-            monkeypatch.setattr(VaultFolder, "create", real)
-            library.llm.replies = ["## Theirs\nTheir summary of the chapter, with enough words to look up."]
-            save_brief(library, theirs, book)
-        return real(self, path, text)
-
-    monkeypatch.setattr(VaultFolder, "create", saved_first)
-    saved = ours.save_summary(summary)
-
-    path = "one/01 One/01 One - brief summary.md"
-    assert saved.replaced and saved.message == f"Replaced the brief summary in the vault: {path}"
-    assert sorted(path.name for path in (root / "one" / "01 One").iterdir()) == [
-        "01 One - brief summary.md",
-        "01 One.md",
-    ]
-    assert "Our summary" in note(root, path)[1]
-
-
-def test_a_note_of_the_owners_with_a_chapter_notes_name_is_left_alone(library, vault, root, book):
-    mine = root / "one" / "02 Two" / "02 Two.md"
+    monkeypatch.setattr(VaultFolder, "new_folder", owner_makes_it_first)
     save_brief(library, vault, book)
-    mine.unlink()
-    mine.write_text("my own note about chapter two\n", encoding="utf-8")
 
-    save_brief(library, vault, book, 2)
-
-    assert mine.read_text(encoding="utf-8") == "my own note about chapter two\n"
-    assert note(root, "one/02 Two/02 Two (2).md")[0]["number"] == 2
+    assert not any((root / "one").iterdir())
+    assert note(root, "one (2)/one (2).md")[0]["checksum"] == book.checksum

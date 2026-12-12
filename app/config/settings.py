@@ -421,8 +421,8 @@ class VaultSettings:
     Attributes:
         directory: the vault inside the container, which Compose mounts from `OBSIDIAN_VAULT` on the
             host and names in `VAULT_DIR`. None when unset, empty or blank: no vault.
-        timezone: the zone of the dates in the vault's note names and properties, from `TZ`. None
-            when unset or empty: UTC.
+        timezone: the zone of the dates the vault's notes carry, from `TZ`. None when unset or empty:
+            UTC.
     """
 
     directory: Path | None = None

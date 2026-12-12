@@ -19,7 +19,13 @@ from app.generation.base import FINISHED_BY_LENGTH, Attempt, AttemptFailed, Fail
 from app.generation.choices import ModelChoices
 from app.generation.factory import CloudSetup, create_cloud_providers
 from app.generation.prompts import NO_EVIDENCE_MARKER, format_passage, question_answering_messages
-from app.generation.question_answering import NOTHING_RETRIEVED, Answer, QuestionAnsweringService, _MarkerFilter
+from app.generation.question_answering import (
+    NOTHING_RETRIEVED,
+    Answer,
+    AnswerParts,
+    QuestionAnsweringService,
+    _MarkerFilter,
+)
 from app.retrieval.base import Passage, RetrievalFilters
 from app.retrieval.pipeline import RetrievalResult
 from app.utils.logging import INFERENCE_LOGGER, configure_logging
@@ -1285,3 +1291,42 @@ def test_a_question_without_words_names_its_file_answer(settings):
     questions = service(settings, FakeLLM(["You give it up [1]."]))
 
     assert questions.answer_file(questions.answer("¿?", RetrievalFilters())).name == "answer.md"
+
+
+# The parts a downloaded answer is made of, which a vault's entry is written from too
+# (specs/016-obsidian-vault, research.md R13)
+
+
+def test_an_answers_parts_are_what_its_file_is_made_of(settings):
+    questions = service(settings, FakeLLM(["You give it up [1][6]."]))
+    answer = questions.answer("What is  opportunity\ncost?", RetrievalFilters())
+
+    parts = questions.answer_parts(answer)
+
+    assert parts == AnswerParts(
+        question="What is opportunity cost?",
+        text="You give it up [1][6].",
+        sources=(f"[1] {answer.citations[0].reference}",),
+        invented="⚠️ The model cited sources that don't exist: 6.",
+        note="Written by `fake-llm`, a local model.",
+    )
+    assert questions.answer_file(answer).text == (
+        f"# What is opportunity cost?\n\nYou give it up [1][6].\n\n## Sources\n\n- {parts.sources[0]}\n\n"
+        f"{parts.invented}\n\n---\n\n{parts.note}\n"
+    )
+
+
+def test_an_answers_parts_take_the_note_theyre_given_and_leave_out_what_it_hasnt(settings):
+    questions = service(settings, FakeLLM([f"{NO_EVIDENCE_MARKER} The passages don't say."]))
+
+    parts = questions.answer_parts(questions.answer("Why?", RetrievalFilters()), note="A note.")
+
+    assert parts == AnswerParts(
+        question="Why?", text="The passages don't say.", sources=(), invented=None, note="A note."
+    )
+
+
+def test_an_answer_no_model_wrote_has_no_parts(settings):
+    questions = service(settings, FakeLLM(["never used"]), ())
+
+    assert questions.answer_parts(questions.answer("Why?", RetrievalFilters())) is None

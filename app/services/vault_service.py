@@ -2,18 +2,18 @@
 
 The vault holds the owner's notes, not the library's data: nothing in the library reads it, and the
 app writes into it only when the owner saves. Each book has a folder, found by the checksum in its
-book note wherever the owner moved it, holding a note for the book and a folder and note for each
-chapter. A summary goes into its chapter's folder, replacing the one of its type; an answer becomes
-a new note, filed by what it cites. Nothing is deleted, and the one note ever overwritten is a
-summary note, by a newer summary of the same chapter and type (Principle II).
+card wherever the owner moved it. A chapter has one summary note, which the next summary of the
+chapter replaces, whatever its type. An answer is an entry added at the end of a questions file: its
+book's, or the vault's when it was asked of several books, or of the whole library without a single
+book in its sources. Nothing is deleted, and a file changes only by those two writes (Principle II).
 """
 
 import json
-import threading
+import re
 import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import PurePosixPath
 from typing import Any
@@ -25,7 +25,7 @@ from app.generation.downloads import FILE_NAME_LIMIT
 from app.generation.ensemble import EnsembleOutcome
 from app.generation.ensemble_answers import EnsembleAnswer, EnsembleAnswering
 from app.generation.ensemble_summaries import EnsembleSummarizer, EnsembleSummary
-from app.generation.question_answering import Answer, QuestionAnsweringService
+from app.generation.question_answering import Answer, AnswerParts, QuestionAnsweringService
 from app.generation.summarization import ChapterSummarizer, ChapterSummary
 from app.retrieval.base import RetrievalFilters
 from app.storage.catalog import Book, BookCatalog
@@ -38,9 +38,15 @@ NOT_SET = "The vault isn't set: set OBSIDIAN_VAULT in .env and run make up."
 NO_ANSWER = "There is no answer to save: no model wrote one."
 NO_SUMMARY = "There is no summary to save: no model wrote one."
 
-# The folder of answers that cite several books, at the vault's top, and of a book's answers that
-# cite several of its chapters, in its folder.
-QUESTIONS = "Questions"
+# The questions file of each book, in its folder, and of the vault, at its top (contracts/vault.md).
+QUESTIONS_FILE = "Questions and answers"
+# The folder of a book's summaries, one per chapter.
+SUMMARIES = "Summaries"
+# The opening line of the vault's questions file (contracts/vault.md, The text of a questions file).
+VAULT_QUESTIONS = (
+    "The questions saved about several books, or about the whole library without a single book in their "
+    "sources, oldest first."
+)
 
 # What a file system or an Obsidian link refuses in a name (research.md R7). Obsidian's help: "A
 # string which contains the following characters may not work as a link: # | ^ : %% [[ ]]". The
@@ -59,7 +65,6 @@ NAME_ROOM = FILE_NAME_LIMIT - _SUFFIX_ROOM
 _NAME_BYTES = 240
 # A name is cut at a word when one ends within this many characters of the limit.
 _CUT_WINDOW = 20
-_QUESTION_WORDS = 8
 # A name is tried with suffixes up to this one before the save gives up.
 _MOST_SUFFIXES = 999
 
@@ -106,15 +111,8 @@ def _cut(text: str, room: int, size: int = _NAME_BYTES) -> str:
 
 
 def book_name(title: str) -> str:
-    """The name of a book's folder and of its book note."""
+    """The name of a book's folder and of its card."""
     return note_name(title, "Untitled")
-
-
-def chapter_name(number: int, title: str | None, width: int) -> str:
-    """The name of a chapter's folder and of its chapter note: its number, padded so that the folders
-    sort in order, and its title."""
-    padded = f"{number:0{width}d}"
-    return note_name(f"{padded} {title or ''}", padded)
 
 
 def chapter_width(numbers: Iterable[int]) -> int:
@@ -122,17 +120,11 @@ def chapter_width(numbers: Iterable[int]) -> int:
     return max(2, len(str(max(numbers, default=0))))
 
 
-def summary_name(chapter_folder: str, summary_type: str) -> str:
-    """The name of a summary note: its chapter's folder, and its type."""
-    tail = f" - {note_name(summary_type, 'chapter')} summary"
-    return note_name(chapter_folder, "Chapter", NAME_ROOM - len(tail)) + tail
-
-
-def answer_name(saved: datetime, question: str) -> str:
-    """The name of an answer note: when it was saved, to the minute, and the question's first words."""
-    stamp = saved.strftime("%Y-%m-%d %H%M")
-    words = " ".join(question.split()[:_QUESTION_WORDS])
-    return f"{stamp} {note_name(words, 'Question', NAME_ROOM - len(stamp) - 1)}"
+def summary_name(number: int, title: str | None, width: int) -> str:
+    """The name of a chapter's summary note, in its book's Summaries folder: the chapter's number,
+    padded so that the notes sort in the book's order, and its title (contracts/vault.md, Names)."""
+    padded = f"{number:0{width}d}"
+    return note_name(f"{padded} {title or ''}", padded)
 
 
 def suffixed(name: str, count: int) -> str:
@@ -140,14 +132,119 @@ def suffixed(name: str, count: int) -> str:
     return name if count == 1 else f"{name} ({count})"
 
 
-def chapter_label(number: int, title: str | None) -> str:
-    """How a link to a chapter reads: `2. The dual revolution`."""
-    return f"{number}. {title}" if title else str(number)
+def chapter_words(number: int, title: str | None) -> str:
+    """How an entry names a chapter: `chapter 2, The dual revolution`, or `chapter 2` when it has no
+    title."""
+    return f"chapter {number}, {title}" if title else f"chapter {number}"
+
+
+def chapters_words(numbers: Sequence[int]) -> str:
+    """How an entry names the chapters picked for several books: `chapter 2`, `chapters 2 and 5`."""
+    return f"chapter {numbers[0]}" if len(numbers) == 1 else f"chapters {listing([str(n) for n in numbers])}"
+
+
+def listing(items: Sequence[str]) -> str:
+    """Items in a sentence: `a`, `a and b`, `a, b and c`."""
+    return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
+
+
+# An ATX heading: up to three spaces, one to six #, then a space, a tab or the line's end. A fence opens
+# and closes a code block, whose lines are code, not headings.
+_HEADING = re.compile(r"^( {0,3})(#{1,6})(?=[ \t]|$)")
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+
+
+def nest_headings(text: str, levels: int = 2) -> str:
+    """The text with each of its headings moved down, to at most `######`, so that a model's own
+    headings sit under the question's in a questions file's outline (research.md R13). Lines in
+    fenced code blocks stay as they are, and so does every other character."""
+    lines = text.splitlines(keepends=True)
+    fence: str | None = None
+    for index, line in enumerate(lines):
+        opened = _FENCE.match(line)
+        if fence is not None:
+            if opened and opened.group(1)[0] == fence[0] and len(opened.group(1)) >= len(fence):
+                if not line[opened.end() :].strip():
+                    fence = None
+            continue
+        if opened:
+            fence = opened.group(1)
+            continue
+        heading = _HEADING.match(line)
+        if heading:
+            marks = "#" * min(6, len(heading.group(2)) + levels)
+            lines[index] = heading.group(1) + marks + line[heading.end() :]
+    return "".join(lines)
+
+
+def book_card(book: Book) -> str:
+    """A book's card: its title, author, language and checksum as properties, by which its folder is
+    found, and a heading. It lists no chapters, and the app never changes it (data-model.md, Book
+    card)."""
+    properties = {
+        MARKER: "book",
+        "title": book.title,
+        "author": book.author or None,
+        "language": book.language or None,
+        "checksum": book.checksum,
+    }
+    lines = [f"# {book.title}"]
+    if book.author:
+        lines += ["", f"By {book.author}."]
+    return frontmatter(properties) + "\n".join(lines) + "\n"
+
+
+def questions_opening(card: PurePosixPath | None, title: str | None) -> str:
+    """A new questions file, before its first entry: its properties and its opening line, which name
+    the book whose file it is, or none for the vault's (contracts/vault.md, The text of a questions
+    file)."""
+    if card is None:
+        return frontmatter({MARKER: "questions"}) + VAULT_QUESTIONS + "\n"
+    book = link(card, title or "")
+    return frontmatter({MARKER: "questions", "book": book}) + f"The questions saved about {book}, oldest first.\n"
+
+
+def entry_text(parts: AnswerParts, asked_of: str, language: str | None, saved: datetime) -> str:
+    """An answer's entry in a questions file: the question as its heading, what it was asked of, the
+    answer with its own headings moved down, its sources, the numbers that point to no passage, and
+    the closing note with the date and time it was saved (data-model.md, Entry; research.md R13).
+
+    Args:
+        parts: what the downloaded answer is made of.
+        asked_of: what the question was asked of, links included.
+        language: the language asked for, if any.
+        saved: when it was saved, in the vault's zone.
+    """
+    language = " ".join((language or "").split())
+    blocks = [
+        f"## {parts.question}",
+        f"Asked of {asked_of}{f', in {language}' if language else ''}.",
+        nest_headings(parts.text),
+    ]
+    if parts.sources:
+        blocks.append("### Sources\n\n" + "\n".join(f"- {line}" for line in parts.sources))
+    if parts.invented:
+        blocks.append(parts.invented)
+    blocks += ["---", f"{parts.note} Saved on {saved:%Y-%m-%d} at {saved:%H:%M}."]
+    return "\n\n".join(blocks) + "\n"
+
+
+def notes_of(notes: Sequence[VaultNote], folder: PurePosixPath | None, kind: str) -> list[VaultNote]:
+    """The notes of a kind that belong to a book's folder, or to no book's when the folder is None: a
+    note belongs to the nearest folder above it that holds a book card (research.md R4). So a note the
+    owner moved anywhere inside its book's folder is still the book's, and a book's folder moved inside
+    another's keeps its notes apart."""
+    cards = {note.path.parent for note in notes if _kind(note) == "book"}
+    return [
+        note
+        for note in notes
+        if _kind(note) == kind and next((parent for parent in note.path.parents if parent in cards), None) == folder
+    ]
 
 
 def link(path: PurePosixPath, label: str) -> str:
     """An Obsidian link to a note, as a path from the vault's root, which still resolves when two
-    notes share a name, such as two books' chapter notes (research.md R5)."""
+    notes share a name, such as two books' summaries of the same chapter (research.md R5)."""
     label = " ".join(label.replace("[", " ").replace("]", " ").replace("|", " ").split())
     target = path.with_suffix("").as_posix()
     return f"[[{target}|{label}]]" if label else f"[[{target}]]"
@@ -186,43 +283,24 @@ def _scalar(value: Any) -> str:
     return json.dumps(text, ensure_ascii=False)
 
 
-@dataclass(frozen=True)
-class Place:
-    """Where an answer is filed (data-model.md, Filing an answer).
+def file_answer(filters: RetrievalFilters, citations: Sequence[Citation]) -> str | None:
+    """The book whose questions file takes an answer, or None for the vault's, the first rule that
+    applies deciding (FR-014; data-model.md, Filing an answer):
 
-    Attributes:
-        book_id: the book whose folder holds it; None for the Questions folder at the vault's top.
-        chapter_number: the chapter whose folder holds it; None for the book's Questions folder.
-    """
-
-    book_id: str | None = None
-    chapter_number: int | None = None
-
-
-def file_answer(filters: RetrievalFilters, citations: Sequence[Citation]) -> Place:
-    """Where an answer goes, the first rule that applies deciding (FR-014):
-
-    1. The request named one book and one of its chapters: that chapter's folder.
-    2. All its citations point to one chapter: that chapter's folder.
-    3. All its citations point to one book: that book's Questions folder.
-    4. Its citations point to several books: the vault's Questions folder.
-    5. It cites nothing: its book's Questions folder when the request named one book, otherwise the
-       vault's.
+    1. The request named one book, whatever its chapters: that book's.
+    2. It named several: the vault's, whatever the answer cites.
+    3. It named none, and the citations all point to one book: that book's.
+    4. It named none, and they point to several books or none: the vault's.
 
     Args:
         filters: what the request was asked with, kept since then: the dropdowns may have changed.
         citations: the answer's resolved citations, the invented ones left out.
     """
-    if len(filters.book_ids) == 1 and len(filters.chapter_numbers) == 1:
-        return Place(filters.book_ids[0], filters.chapter_numbers[0])
-    if citations:
-        chapters = {(citation.book_id, citation.chapter_number) for citation in citations}
-        if len(chapters) == 1:
-            [(book_id, chapter_number)] = chapters
-            return Place(book_id, chapter_number)
-        books = {book_id for book_id, _ in chapters}
-        return Place(books.pop()) if len(books) == 1 else Place()
-    return Place(filters.book_ids[0]) if len(filters.book_ids) == 1 else Place()
+    asked = set(filters.book_ids)
+    if asked:
+        return asked.pop() if len(asked) == 1 else None
+    cited = {citation.book_id for citation in citations}
+    return cited.pop() if len(cited) == 1 else None
 
 
 @dataclass(frozen=True)
@@ -230,36 +308,15 @@ class SavedNote:
     """A save's result.
 
     Attributes:
-        path: the note's path in the vault, with `/` separators.
-        replaced: whether it took an earlier summary's place.
+        path: the path in the vault, with `/` separators, of the summary note, or of the questions file
+            the answer was added to.
+        replaced: whether a summary took an earlier summary's place.
         message: what the tab and the command show.
     """
 
     path: str
     replaced: bool
     message: str
-
-
-@dataclass(frozen=True)
-class _Chapter:
-    number: int
-    title: str
-    folder: PurePosixPath
-    note: PurePosixPath
-
-
-@dataclass(frozen=True)
-class _Shelf:
-    """A book's place in the vault: its folder, its book note and its chapters."""
-
-    book: Book
-    folder: PurePosixPath
-    note: PurePosixPath
-    chapters: dict[int, _Chapter] = field(default_factory=dict)
-
-    @property
-    def questions(self) -> PurePosixPath:
-        return self.folder / QUESTIONS
 
 
 def _kind(note: VaultNote) -> str:
@@ -277,8 +334,9 @@ class VaultService:
         folder: the vault; None when it isn't set, and nothing is saved.
         catalog: where a book's title, author, language, checksum and chapters are read.
         summaries, ensemble_summaries, questions, ensemble_answers: the services whose files a
-            download holds: a note holds exactly that text (FR-016, FR-017).
-        timezone: the zone of the dates in names and properties; None for UTC (research.md R6).
+            download holds: a summary note holds that text, and an entry the same parts (FR-016,
+            FR-017).
+        timezone: the zone of the dates the notes carry; None for UTC (research.md R6).
         clock: the time now, in that zone; for tests.
     """
 
@@ -302,7 +360,6 @@ class VaultService:
         self.zone = timezone or "UTC"
         zone = ZoneInfo(timezone) if timezone else UTC
         self._clock = clock or (lambda: datetime.now(zone))
-        self._lock = threading.Lock()
 
     @classmethod
     def off(cls) -> "VaultService":
@@ -328,14 +385,15 @@ class VaultService:
             raise VaultError(NOT_SET)
 
     def save_summary(self, summary: ChapterSummary | EnsembleSummary) -> SavedNote:
-        """Save a summary into its chapter's folder, replacing the note of its type, whatever its
-        language or model, or creating one (FR-011, FR-012). The book's folder and the notes of the
-        book and of every chapter are created first, where missing (FR-010).
+        """Save a summary as its chapter's one summary note: the one already among the book's notes is
+        replaced, whatever its type, language or model, name or place in the book's folder; without
+        one, a note is created in the book's Summaries folder (FR-011, FR-012). The book's folder and
+        card are created first, when the vault has no card of the book (FR-010).
 
         Raises:
             VaultError: the vault isn't set; no model wrote the summary; its book is no longer in the
-                library; the vault holds two book notes of the book, or two summaries of the type in
-                the chapter; or the note couldn't be written. The step that refuses writes nothing.
+                library; the vault holds two cards of the book, or two summaries of the chapter; or the
+                note couldn't be written. The step that refuses writes nothing.
         """
         self.require()
         if isinstance(summary, EnsembleSummary):
@@ -350,16 +408,21 @@ class VaultService:
             final = summary
             body = self._summaries.summary_file(summary).text
             models, synthesizer = [summary.model], None
-        with self._lock, _writing():
+        with self._folder.lock(), _writing():
             book = self._book(final.book_id, final.book_title)
             saved = self._now()
+            listed = self._catalog.chapters(book.book_id)
+            number = final.chapter_number
+            titles = dict(listed)
+            if number not in titles:
+                raise VaultError(_gone(book.title))
             notes = self._folder.scan()
-            shelf = self._shelve(book, notes)
-            chapter = self._chapter(shelf, final.chapter_number)
+            folder, card = self._place(book, notes)
             properties = {
                 MARKER: "summary",
-                "book": link(shelf.note, book.title),
-                "chapter": link(chapter.note, chapter_label(chapter.number, chapter.title)),
+                "book": link(card, book.title),
+                "chapter": number,
+                "chapter-title": titles[number] or None,
                 "summary-type": final.summary_type,
                 "language": final.language,
                 "models": models,
@@ -369,14 +432,15 @@ class VaultService:
                 "uncited": final.statements_without_source,
             }
             text = frontmatter(properties) + body
-            found = _summaries(notes, chapter, final.summary_type)
+            found = _chapter_summaries(notes, folder, number, book.title)
             if found:
                 path, replaced = found[0].path, True
                 self._folder.replace(path, text)
             else:
-                path, replaced = self._new_summary(chapter, final.summary_type, text)
+                name = summary_name(number, titles[number], chapter_width(titles))
+                path, replaced = self._create_free(folder / SUMMARIES, name, text), False
             if replaced:
-                message = f"Replaced the {final.summary_type} summary in the vault: {path}"
+                message = f"Replaced chapter {number}'s summary in the vault: {path}"
             else:
                 message = f"Saved to the vault: {path}"
             log_event(logger, "summary saved to the vault", path=str(path), replaced=replaced)
@@ -385,9 +449,11 @@ class VaultService:
     def save_answer(
         self, answer: Answer | EnsembleAnswer, filters: RetrievalFilters, language: str | None = None
     ) -> SavedNote:
-        """Save an answer as a new note, filed by the filters it was asked with and what it cites
-        (FR-013, FR-014). The folders and notes of every book it involves are created first, where
-        missing.
+        """Add an answer as an entry at the end of its questions file: its book's, or the vault's, by
+        what it was asked of and what it cites (FR-013, FR-014). The file is created, with its
+        properties and opening line, when the vault has none; the cards of the book whose file takes
+        it, and of the books it was asked of when there were several, are created first, where missing
+        (research.md R8).
 
         Args:
             answer: the final answer, a single model's or an ensemble's.
@@ -396,62 +462,116 @@ class VaultService:
 
         Raises:
             VaultError: the vault isn't set; no model wrote the answer; a book it involves is no
-                longer in the library; the vault holds two book notes of one of them; or the note
-                couldn't be written.
+                longer in the library; the vault holds two cards of one of them, or two questions files
+                where the answer goes; the file kept changing; or the note couldn't be written. The step
+                that refuses writes nothing.
         """
         self.require()
         if isinstance(answer, EnsembleAnswer):
-            final = answer.final
-            file = self._ensemble_answers.answer_file(answer)
+            final, parts = answer.final, self._ensemble_answers.answer_parts(answer)
         else:
-            final = answer
-            file = self._questions.answer_file(answer)
-        if final is None or file is None:
+            final, parts = answer, self._questions.answer_parts(answer)
+        if final is None or parts is None:
             raise NothingToSaveError(NO_ANSWER)
-        if isinstance(answer, EnsembleAnswer):
-            models, synthesizer = _ensemble_models(
-                answer.outcome, answer.members, answer.order, answer.synthesizer, final
-            )
-        else:
-            models, synthesizer = [answer.model], None
-        citations = final.citations
-        place = file_answer(filters, citations)
-        titles = {citation.book_id: citation.book_title for citation in citations}
-        linked = list(dict.fromkeys(titles)) or (list(filters.book_ids) if len(filters.book_ids) == 1 else [])
-        involved = list(dict.fromkeys(linked + ([place.book_id] if place.book_id else [])))
-        with self._lock, _writing():
-            books = [self._book(book_id, titles.get(book_id, book_id)) for book_id in involved]
+        owner = file_answer(filters, final.citations)
+        asked = list(dict.fromkeys(filters.book_ids))
+        linked = asked if len(asked) > 1 else []
+        titles = {citation.book_id: citation.book_title for citation in final.citations}
+        with self._folder.lock(), _writing():
+            books = {
+                book_id: self._book(book_id, titles.get(book_id, book_id))
+                for book_id in dict.fromkeys([*([owner] if owner else []), *linked])
+            }
             saved = self._now()
             notes = self._folder.scan()
-            # A book's new folder is at the vault's top, inside no other book's: one scan serves all.
-            shelves = {book.book_id: self._shelve(book, notes) for book in books}
-            chapters = []
-            for book_id, number in dict.fromkeys((citation.book_id, citation.chapter_number) for citation in citations):
-                chapter = shelves[book_id].chapters.get(number)
-                if chapter is not None:
-                    chapters.append(link(chapter.note, chapter_label(chapter.number, chapter.title)))
-            if place.book_id is None:
-                folder = PurePosixPath(QUESTIONS)
-            else:
-                shelf = shelves[place.book_id]
-                chapter = shelf.chapters.get(place.chapter_number) if place.chapter_number is not None else None
-                folder = chapter.folder if chapter is not None else shelf.questions
-            question = " ".join(final.question.split())
-            properties = {
-                MARKER: "answer",
-                "question": question,
-                "books": [link(shelves[book_id].note, shelves[book_id].book.title) for book_id in linked],
-                "chapters": chapters,
-                "models": models,
-                "synthesizer": synthesizer,
-                "language": language,
-                "saved": saved,
-                "abstained": final.insufficient_evidence,
-            }
-            self._folder.folder(folder)
-            path = self._create_free(folder, answer_name(saved, question), frontmatter(properties) + file.text)
+            # Every refusal comes before the first write: two cards of a book, or two questions files.
+            found = {book_id: self._card_of(book, notes) for book_id, book in books.items()}
+            held = self._questions_file(owner, books, found, notes)
+            places = {book_id: self._place(book, notes, found[book_id]) for book_id, book in books.items()}
+            asked_of = self._asked_of(filters, books, places, notes)
+            text = entry_text(parts, asked_of, language, saved)
+            path = self._add(held, owner, books, places, text)
             log_event(logger, "answer saved to the vault", path=str(path))
             return SavedNote(str(path), False, f"Saved to the vault: {path}")
+
+    def _questions_file(
+        self,
+        owner: str | None,
+        books: dict[str, Book],
+        found: dict[str, VaultNote | None],
+        notes: list[VaultNote],
+    ) -> VaultNote | None:
+        """The questions file that takes the answer, or None when there is none yet: among its book's
+        notes, or among the notes of no book for the vault's (FR-015).
+
+        Raises:
+            VaultError: there are two; the owner keeps one.
+        """
+        if owner is None:
+            files, whose = notes_of(notes, None, "questions"), "the vault"
+        elif found[owner] is None:
+            return None
+        else:
+            files, whose = notes_of(notes, found[owner].path.parent, "questions"), books[owner].title
+        if len(files) > 1:
+            raise VaultError(
+                f"Two questions files of {whose} are in the vault: {files[0].path} and {files[1].path}. "
+                "Keep one, and save again."
+            )
+        return files[0] if files else None
+
+    def _asked_of(
+        self,
+        filters: RetrievalFilters,
+        books: dict[str, Book],
+        places: dict[str, tuple[PurePosixPath, PurePosixPath]],
+        notes: list[VaultNote],
+    ) -> str:
+        """What a question was asked of, as its entry says it (contracts/vault.md, the `Asked of`
+        table): a book's chapters, each linked to its summary when the vault holds one; the whole
+        book; the books, each linked to its card, after the chapters picked; or the whole library."""
+        asked = list(dict.fromkeys(filters.book_ids))
+        chapters = list(dict.fromkeys(filters.chapter_numbers))
+        if len(asked) == 1:
+            if not chapters:
+                return "the whole book"
+            [book_id] = asked
+            listed = dict(self._catalog.chapters(book_id))
+            summaries = notes_of(notes, places[book_id][0], "summary")
+            named = []
+            for number in chapters:
+                words = chapter_words(number, listed.get(number))
+                held = [note for note in summaries if _number(note.properties.get("chapter")) == number]
+                named.append(link(held[0].path, words) if len(held) == 1 else words)
+            return listing(named)
+        where = listing([link(places[book_id][1], books[book_id].title) for book_id in asked]) if asked else None
+        if chapters:
+            return f"{chapters_words(chapters)} of {where or 'the whole library'}"
+        return where or "the whole library"
+
+    def _add(
+        self,
+        held: VaultNote | None,
+        owner: str | None,
+        books: dict[str, Book],
+        places: dict[str, tuple[PurePosixPath, PurePosixPath]],
+        text: str,
+    ) -> PurePosixPath:
+        """Add the entry at the end of the questions file, or create the file with it, under a free
+        name, when there is none, or when the owner removed it since the scan (contracts/vault.md, A
+        save, step by step)."""
+        if held is not None:
+            try:
+                self._folder.append(held.path, text)
+                return held.path
+            except FileNotFoundError:
+                pass
+        if owner is None:
+            folder, opening = PurePosixPath(), questions_opening(None, None)
+        else:
+            folder, card = places[owner]
+            opening = questions_opening(card, books[owner].title)
+        return self._create_free(folder, QUESTIONS_FILE, f"{opening}\n{text}")
 
     def _now(self) -> datetime:
         return self._clock().replace(microsecond=0)
@@ -460,151 +580,63 @@ class VaultService:
         try:
             return self._catalog.get(book_id)
         except BookNotFoundError:
-            raise VaultError(
-                f"{title} is no longer in the library, so its notes can't be filed. Ask again once it's added back."
-            ) from None
+            raise VaultError(_gone(title)) from None
 
-    def _chapter(self, shelf: _Shelf, number: int) -> _Chapter:
-        chapter = shelf.chapters.get(number)
-        if chapter is None:
-            raise VaultError(
-                f"{shelf.book.title} is no longer in the library, so its notes can't be filed. Ask again once "
-                "it's added back."
-            )
-        return chapter
+    def _place(
+        self, book: Book, notes: list[VaultNote], found: VaultNote | None = None
+    ) -> tuple[PurePosixPath, PurePosixPath]:
+        """The book's folder and card: the card with the book's checksum, wherever it is in the vault,
+        or a new folder at the vault's top, with a new card and nothing else (research.md R8).
 
-    def _shelve(self, book: Book, notes: list[VaultNote], rescanned: bool = False) -> _Shelf:
-        """Find the book's folder by its checksum, or make one at the vault's top, and create whatever
-        is missing of its book note and of every chapter's folder and note (research.md R8)."""
+        Args:
+            book: the book.
+            notes: the vault's notes, from the save's scan.
+            found: the book's card, when the save has already looked for it.
+        """
+        found = found or self._card_of(book, notes)
+        if found is not None:
+            return found.path.parent, found.path
+        folder = self._new_book_folder(book)
+        card = folder / f"{folder.name}.md"
+        self._folder.create(card, book_card(book))
+        return folder, card
+
+    @staticmethod
+    def _card_of(book: Book, notes: list[VaultNote]) -> VaultNote | None:
+        """The book's card, found by its checksum, or None.
+
+        Raises:
+            VaultError: two cards carry the checksum; the owner keeps one.
+        """
         found = [
             note for note in notes if _kind(note) == "book" and str(note.properties.get("checksum")) == book.checksum
         ]
         if len(found) > 1:
             raise VaultError(
-                f"Two book notes in the vault are the same book: {found[0].path} and {found[1].path}. "
+                f"Two book cards in the vault are the same book: {found[0].path} and {found[1].path}. "
                 "Keep one, and save again."
             )
-        listed = self._catalog.chapters(book.book_id)
-        width = chapter_width(number for number, _ in listed)
-        if found:
-            folder, note = found[0].path.parent, found[0].path
-        else:
-            folder = self._new_book_folder(book, rescanned)
-            if isinstance(folder, _Shelf):
-                return folder
-            note = folder / f"{folder.name}.md"
-            planned = [(number, title, folder / chapter_name(number, title, width)) for number, title in listed]
-            self._folder.create(note, self._book_note(book, [(n, t, f / f"{f.name}.md") for n, t, f in planned]))
-            notes = [*notes, VaultNote(note, {MARKER: "book", "checksum": book.checksum})]
-        owned = self._chapter_notes(folder, notes)
-        chapters = {}
-        for number, title in listed:
-            name = chapter_name(number, title, width)
-            mine = owned.get(number, [])
-            if len(mine) > 1:
-                raise VaultError(
-                    f"Two notes of chapter {number} of {book.title} are in the vault: {mine[0].path} and "
-                    f"{mine[1].path}. Keep one, and save again."
-                )
-            if mine:
-                chapters[number] = _Chapter(number, title, mine[0].path.parent, mine[0].path)
-                continue
-            chapters[number] = self._new_chapter(book, folder, note, number, title, name)
-        return _Shelf(book, folder, note, chapters)
+        return found[0] if found else None
 
-    def _new_chapter(
-        self, book: Book, folder: PurePosixPath, note: PurePosixPath, number: int, title: str, name: str
-    ) -> _Chapter:
-        """Create a chapter's note, in the folder of its name, made if missing. When the note's name is
-        taken, the vault is scanned once more, in case another process just wrote this chapter's note;
-        otherwise the note takes a free name, and the note there is left alone (research.md R8)."""
-        chapter_folder = folder / name
-        self._folder.folder(chapter_folder)
-        text = self._chapter_note(book, note, number, title)
-        try:
-            path = chapter_folder / f"{name}.md"
-            self._folder.create(path, text)
-            return _Chapter(number, title, chapter_folder, path)
-        except FileExistsError:
-            found = self._chapter_notes(folder, self._folder.scan()).get(number, [])
-            if found:
-                return _Chapter(number, title, found[0].path.parent, found[0].path)
-            return _Chapter(number, title, chapter_folder, self._create_free(chapter_folder, name, text))
-
-    def _new_summary(self, chapter: _Chapter, summary_type: str, text: str) -> tuple[PurePosixPath, bool]:
-        """Create a chapter's summary note of a type under its name, and whether it replaced one. When
-        the name is taken, the vault is scanned once more, in case another process just saved a summary
-        of this type, which is then replaced; otherwise the note there is the owner's, left alone, and
-        the summary takes a free name (FR-011, research.md R8)."""
-        name = summary_name(chapter.folder.name, summary_type)
-        path = chapter.folder / f"{name}.md"
-        try:
-            self._folder.create(path, text)
-            return path, False
-        except FileExistsError:
-            found = _summaries(self._folder.scan(), chapter, summary_type)
-            if found:
-                self._folder.replace(found[0].path, text)
-                return found[0].path, True
-            return self._create_free(chapter.folder, name, text), False
-
-    def _new_book_folder(self, book: Book, rescanned: bool) -> "PurePosixPath | _Shelf":
-        """Claim a free name at the vault's top for a new book's folder: its title, then ` (2)` and on,
-        never `Questions` (FR-015, FR-021). When another process claims the name first, the vault is
-        scanned once more, in case it was this book's own folder (research.md R8, Concurrency)."""
+    def _new_book_folder(self, book: Book) -> PurePosixPath:
+        """Claim a free name at the vault's top for a new book's folder: its title, then ` (2)` and on
+        (FR-021). The vault's lock keeps the app's other saves out, so a name
+        taken meanwhile is the owner's, and the next is tried (research.md R12)."""
         name = book_name(book.title)
         for count in range(1, _MOST_SUFFIXES + 1):
             candidate = PurePosixPath(suffixed(name, count))
-            if candidate.name.casefold() == QUESTIONS.casefold() or self._folder.exists(candidate):
+            if self._folder.exists(candidate):
                 continue
             try:
                 self._folder.new_folder(candidate)
                 return candidate
             except FileExistsError:
-                if not rescanned:
-                    return self._shelve(book, self._folder.scan(), rescanned=True)
+                continue
         raise VaultError(f"{name} has no free name left at the vault's top: the note wasn't saved.")
 
-    @staticmethod
-    def _chapter_notes(folder: PurePosixPath, notes: list[VaultNote]) -> dict[int, list[VaultNote]]:
-        """The chapter notes in a book's folder, by number: those whose nearest folder holding a book
-        note is this one, so a book moved inside another's folder keeps its chapters apart."""
-        book_folders = {note.path.parent for note in notes if _kind(note) == "book"}
-        owned: dict[int, list[VaultNote]] = {}
-        for note in notes:
-            number = _number(note.properties.get("number"))
-            if _kind(note) != "chapter" or number is None:
-                continue
-            owner = next((parent for parent in note.path.parents if parent in book_folders), None)
-            if owner == folder:
-                owned.setdefault(number, []).append(note)
-        return owned
-
-    @staticmethod
-    def _book_note(book: Book, chapters: list[tuple[int, str, PurePosixPath]]) -> str:
-        properties = {
-            MARKER: "book",
-            "title": book.title,
-            "author": book.author or None,
-            "language": book.language or None,
-            "checksum": book.checksum,
-        }
-        lines = [f"# {book.title}", ""]
-        if book.author:
-            lines += [f"By {book.author}.", ""]
-        lines += ["## Chapters", ""]
-        lines += [f"- {link(path, chapter_label(number, title))}" for number, title, path in chapters]
-        return frontmatter(properties) + "\n".join(lines) + "\n"
-
-    @staticmethod
-    def _chapter_note(book: Book, book_note: PurePosixPath, number: int, title: str) -> str:
-        properties = {MARKER: "chapter", "book": link(book_note, book.title), "number": number, "title": title or None}
-        heading = chapter_label(number, title)
-        return frontmatter(properties) + f"# {heading}\n\nA chapter of {link(book_note, book.title)}.\n"
-
     def _create_free(self, folder: PurePosixPath, name: str, text: str) -> PurePosixPath:
-        """Create a note under the name, or the first free one with a suffix: a note there is never
-        replaced (FR-013)."""
+        """Create a note under the name, or the first free one with a suffix: a note of the owner's
+        there is never replaced (FR-024)."""
         for count in range(1, _MOST_SUFFIXES + 1):
             path = folder / f"{suffixed(name, count)}.md"
             try:
@@ -615,25 +647,25 @@ class VaultService:
         raise VaultError(f"{folder / name} has no free name left: the note wasn't saved.")
 
 
-def _summaries(notes: list[VaultNote], chapter: _Chapter, summary_type: str) -> list[VaultNote]:
-    """The chapter's summary note of a type, found in its folder whatever its name, or none.
+def _chapter_summaries(notes: list[VaultNote], folder: PurePosixPath, number: int, title: str) -> list[VaultNote]:
+    """The chapter's summary note among the book's notes, wherever the owner moved or renamed it in the
+    book's folder, or none (data-model.md, Summary note).
 
     Raises:
         VaultError: two of them are there; the owner keeps one.
     """
-    found = [
-        note
-        for note in notes
-        if note.path.parent == chapter.folder
-        and _kind(note) == "summary"
-        and str(note.properties.get("summary-type")) == summary_type
-    ]
+    found = [note for note in notes_of(notes, folder, "summary") if _number(note.properties.get("chapter")) == number]
     if len(found) > 1:
         raise VaultError(
-            f"Two {summary_type} summaries of chapter {chapter.number} are in the vault: "
-            f"{found[0].path} and {found[1].path}. Keep one, and save again."
+            f"Two summaries of chapter {number} of {title} are in the vault: {found[0].path} and {found[1].path}. "
+            "Keep one, and save again."
         )
     return found
+
+
+def _gone(title: str) -> str:
+    """The refusal of a save whose book has left the library since."""
+    return f"{title} is no longer in the library, so its notes can't be filed. Ask again once it's added back."
 
 
 def _ensemble_models(

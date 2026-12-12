@@ -42,6 +42,7 @@ from app.generation.prompts import PanelAnswer, answer_letter, question_answerin
 from app.generation.question_answering import (
     Answer,
     AnswerFile,
+    AnswerParts,
     QuestionAnsweringService,
     Reply,
     abstention_checked,
@@ -282,9 +283,21 @@ class EnsembleAnswering:
         members whose answers it drew on, or the local model and the members that failed; None when
         no model wrote a final answer: the synthesizer failed, every member found nothing, or
         nothing was retrieved."""
-        final = answer.final
-        if final is None:
+        if answer.final is None:
             return None
+        return self._questions.answer_file(answer.final, self._final_note(answer))
+
+    def answer_parts(self, answer: EnsembleAnswer) -> AnswerParts | None:
+        """What the final answer's file is made of, with the ensemble's closing note, or None when no
+        model wrote a final answer (specs/016-obsidian-vault, research.md R13)."""
+        if answer.final is None:
+            return None
+        return self._questions.answer_parts(answer.final, self._final_note(answer))
+
+    def _final_note(self, answer: EnsembleAnswer) -> str | None:
+        """The final answer's closing note: the synthesizer and the members it drew on, or the local
+        model and the members that failed."""
+        final = answer.final
         label = self._questions.label_of
         named = {member.index: f"`{member.model}` ({label(member.provider)})" for member in answer.members}
         note = None
@@ -296,7 +309,7 @@ class EnsembleAnswering:
         elif answer.outcome is EnsembleOutcome.LOCAL_ALONE:
             failed = listed(list(named.values()))
             note = f"Written by `{final.model}`, a local model, after every member of the panel failed: {failed}."
-        return self._questions.answer_file(final, note)
+        return note
 
     def member_file(self, member: MemberAnswer) -> AnswerFile | None:
         """A member's answer as a Markdown file to download, whatever becomes of the final one, its

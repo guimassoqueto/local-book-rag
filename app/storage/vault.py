@@ -1,17 +1,24 @@
 """The Obsidian vault's folder: finding the app's notes by their properties, and writing a note whole
-or not at all (specs/016-obsidian-vault, research.md R3 and R4).
+or not at all (specs/016-obsidian-vault, research.md R3, R4 and R12).
 
 Every note goes through a hidden temporary file in its own folder, which Obsidian doesn't show, synced
 to disk, then renamed into place: a crash leaves the old note or the new one, never part of one.
 `create()` takes a name only if it's free, through a hard link, so a note the owner wrote in is never
-replaced. Nothing here deletes a note: the only file ever removed is the app's own temporary file.
+replaced. `append()` adds at the end of a questions file by writing back, unchanged, the bytes it read,
+and renames only if the file is still as it read it. Nothing here deletes a note: the only file ever
+removed is the app's own temporary file. `lock()` keeps saves, in any of the app's processes, from
+running at once, and writes nothing.
 """
 
 import codecs
 import errno
+import fcntl
 import os
 import secrets
+import stat
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -34,6 +41,14 @@ TEMPORARY_SUFFIX = ".tmp"
 # free and renames, which the lock below keeps from racing within the app.
 _NO_HARD_LINKS = {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV, errno.EMLINK}
 _fallback_lock = threading.Lock()
+
+# A file system that takes no lock on a folder answers one of these. lock() then keeps saves apart
+# within the process only.
+_NO_FOLDER_LOCKS = {errno.ENOLCK, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL}
+_process_lock = threading.Lock()
+
+# How many times append() reads a file again that changed while it wrote, before it gives up.
+APPEND_TRIES = 3
 
 
 @dataclass(frozen=True)
@@ -110,7 +125,7 @@ class VaultFolder:
         """
         target = self.inside(path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        temporary: Path | None = self._write_temporary(target.parent, text)
+        temporary: Path | None = self._write_temporary(target.parent, _encoded(text))
         try:
             try:
                 os.link(temporary, target)
@@ -130,6 +145,63 @@ class VaultFolder:
                 _remove(temporary)
         return target
 
+    def append(self, path: PurePosixPath, text: str) -> Path:
+        """Add the text at the end of a file, writing the file whole (research.md R12).
+
+        The bytes the file holds are read, never decoded, and written back unchanged before the text,
+        after a blank line: one line break after a file that ends with one, two otherwise, none after
+        an empty file. The file keeps its mode. If the file changed between the read and the rename,
+        because Obsidian saved what the owner typed, it is read again, up to APPEND_TRIES times.
+
+        Raises:
+            FileNotFoundError: the file isn't there; nothing was written.
+            VaultError: the path leads outside the vault, or the file kept changing; it is as it was.
+            OSError: the file couldn't be written; it is as it was.
+        """
+        target = self.inside(path)
+        data = _encoded(text)
+        for _ in range(APPEND_TRIES):
+            with target.open("rb") as file:
+                status = os.fstat(file.fileno())
+                held = file.read()
+            separator = b"" if not held else b"\n" if held.endswith(b"\n") else b"\n\n"
+            temporary: Path | None = self._write_temporary(
+                target.parent, held + separator + data, stat.S_IMODE(status.st_mode)
+            )
+            try:
+                if _identity(os.stat(target)) != _identity(status):
+                    continue
+                os.replace(temporary, target)
+                temporary = None
+                _sync_folder(target.parent)
+                return target
+            finally:
+                if temporary is not None:
+                    _remove(temporary)
+        raise VaultError(f"{path} kept changing while the answer was added: save again once it's saved in Obsidian.")
+
+    @contextmanager
+    def lock(self) -> Iterator[None]:
+        """Hold the vault for a whole save: the scan, the cards and the writes (research.md R12).
+
+        It is `flock` on the vault's folder itself, so it keeps apart the saves of every process of the
+        app, the tabs' server and a command beside it, and of every thread. It writes nothing: no lock
+        file is left in the vault. On a file system that takes no lock on a folder, it keeps saves apart
+        within the process only."""
+        descriptor = os.open(self.root, os.O_RDONLY)
+        try:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX)
+            except OSError as error:
+                if error.errno not in _NO_FOLDER_LOCKS:
+                    raise
+                with _process_lock:
+                    yield
+                return
+            yield
+        finally:
+            os.close(descriptor)
+
     def replace(self, path: PurePosixPath, text: str) -> Path:
         """Write a note whole in place of the one there, or as a new note when there is none, making its
         folder if it's missing.
@@ -140,7 +212,7 @@ class VaultFolder:
         """
         target = self.inside(path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        temporary: Path | None = self._write_temporary(target.parent, text)
+        temporary: Path | None = self._write_temporary(target.parent, _encoded(text))
         try:
             os.replace(temporary, target)
             temporary = None
@@ -191,12 +263,13 @@ class VaultFolder:
             raise VaultError(f"{path} leads outside the vault: the note wasn't saved.")
         return target
 
-    def _write_temporary(self, folder: Path, text: str) -> Path:
-        """The text in a new hidden file of the folder, synced to disk."""
-        data = (text if text.endswith("\n") else text + "\n").encode("utf-8")
+    def _write_temporary(self, folder: Path, data: bytes, mode: int | None = None) -> Path:
+        """The bytes in a new hidden file of the folder, synced to disk, with the mode given, if any."""
         temporary = folder / f"{TEMPORARY_PREFIX}{secrets.token_hex(8)}{TEMPORARY_SUFFIX}"
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
         try:
+            if mode is not None:
+                os.fchmod(descriptor, mode)
             with os.fdopen(descriptor, "wb") as file:
                 file.write(data)
                 file.flush()
@@ -212,7 +285,7 @@ def read_properties(path: Path) -> dict[str, Any] | None:
     the first HEAD_LIMIT bytes. None when there is none, or it isn't a mapping YAML can read.
 
     A note longer than that is cut, and the cut may fall inside a character, as it does in a long
-    summary or book note in Portuguese: only that character's first bytes are dropped. A byte that
+    summary or questions file in Portuguese: only that character's first bytes are dropped. A byte that
     isn't UTF-8 anywhere else makes the note the owner's."""
     try:
         with path.open("rb") as file:
@@ -232,6 +305,17 @@ def read_properties(path: Path) -> dict[str, Any] | None:
                 return None
             return properties if isinstance(properties, dict) else None
     return None
+
+
+def _encoded(text: str) -> bytes:
+    """A note's text as the app writes it: UTF-8, ending with a line break."""
+    return (text if text.endswith("\n") else text + "\n").encode("utf-8")
+
+
+def _identity(status: os.stat_result) -> tuple[int, int, int, int]:
+    """What changes when a file is written or replaced: its device and inode, size and modification
+    time, to the nanosecond."""
+    return (status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns)
 
 
 def _sync_folder(folder: Path) -> None:
