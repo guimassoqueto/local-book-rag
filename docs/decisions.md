@@ -1207,6 +1207,19 @@ holds one, so that every link the app writes leads to a note.
 to say where the note went. Scripts save through `ask --vault` and `summarize --vault`, which check
 the vault before any model call, so no cloud request is spent on an answer that couldn't be kept.
 
+**Obsidian Sync syncs the vault from the desktop app, not from the app.** The owner asked that a
+saved note sync through Obsidian Sync when they have a plan, and stay local when they don't or it
+expires. The desktop app's Sync already does both: it syncs every file written into the vault's
+folder, whoever wrote it, and when a plan lapses it stops, leaving the notes in the folder. Obsidian
+Headless (`obsidian-headless` 0.0.14, open beta), run by the app container after each save, was
+considered and rejected. It syncs both ways, or only downloads, and has no mode that only uploads,
+so each save would also write into the vault the edits and deletions made on other devices, which
+Principle II forbids the app. Obsidian's help says not to run it and the desktop app's Sync on the
+same device, and the owner reads the vault in the desktop app on this one. With it, edits made in
+Obsidian here would sync only at the next save. Its sync state would live in the app container,
+which `make up` recreates. And it adds Node 22 and a closed-source package to the image. So a save
+is still a local write, the app sends nothing to Obsidian, and nothing in it knows about Sync.
+
 ## Library lifecycle
 
 **Chunks carry a book revision.** A replacement is indexed next to the live revision and one SQLite
