@@ -810,6 +810,16 @@ empty is UTC, and logs and the catalog stay in UTC. Setting or changing either t
 never emptied. `make doctor` has a `vault` row, saying where it is and its zone, or that it isn't
 set.
 
+**Syncing it.** The app doesn't sync the vault; Obsidian does. With an Obsidian Sync plan, open the
+folder as a vault in the Obsidian desktop app on this machine and turn Sync on for it. Obsidian
+syncs every file written into the folder, the app's notes included, so a note saved with "Save to
+vault" syncs as if you had written it in Obsidian: right away while Obsidian is open, and otherwise
+when it next starts. Without a plan, or once it expires, Sync stops and the notes stay in the folder. A save
+never depends on Sync and never fails because of it. An edit that Sync brings from another device to
+a questions file while an answer is being added to it counts as a change to that file: the save
+tries again, and refuses if the file keeps changing. Don't also run Obsidian Headless (`ob sync`) on
+this folder: Obsidian's help says not to use it and the desktop app's Sync on the same device.
+
 **The layout.** Each book has a folder, named after its title, holding its card, its questions file
 and its summaries, one per chapter. Questions about several books, or about the whole library
 without a single book in their sources, go to a questions file at the vault's top:
