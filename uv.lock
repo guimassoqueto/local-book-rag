@@ -1234,7 +1234,7 @@ wheels = [
 
 [[package]]
 name = "langchain-core"
-version = "1.9.6"
+version = "1.9.7"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "certifi" },
@@ -2646,7 +2646,7 @@ wheels = [
 
 [[package]]
 name = "regex"
-version = "2026.12.26"
+version = "2026.12.28"
 source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/7b/21/d9f34479f9455500d1e64affaa78c7ac367ed35dc2c10319230741dc8df2/regex-2026.12.26.tar.gz", hash = "sha256:29321e31a969f51f75e662de4f66dd2131761c43178ca51c6feff03c9813747e", size = 436341, upload-time = "2026-12-26T20:10:17.541Z" }
 wheels = [
